@@ -1,0 +1,115 @@
+# Volumes with an ENFORCED size, for student data, databases and the registry. Each volume is a folder on the second disk (XFS, mounted at /srv/volumes by
+# deploy/node/install.sh) with a project quota: a full volume gives "no space left" to its owner and to nobody else.
+# This is the provisioner that k3s also ships ("local-path", switched off in install.sh), with our own two scripts.
+# The scripts run in a short privileged pod, because only the node may set quotas. No student text reaches them: the folder name is made by Kubernetes.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hosting-storage
+  labels: { pod-security.kubernetes.io/enforce: privileged }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: volumes, namespace: hosting-storage }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: hosting-volumes }
+rules:
+  - { apiGroups: [""], resources: [nodes, persistentvolumeclaims], verbs: [get, list, watch] }
+  - { apiGroups: [""], resources: [persistentvolumes], verbs: [get, list, watch, create, patch, update, delete] }
+  - { apiGroups: [""], resources: [events], verbs: [create, patch] }
+  - { apiGroups: [storage.k8s.io], resources: [storageclasses], verbs: [get, list, watch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: hosting-volumes }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: hosting-volumes }
+subjects: [{ kind: ServiceAccount, name: volumes, namespace: hosting-storage }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: volumes, namespace: hosting-storage }
+rules:
+  - { apiGroups: [""], resources: [pods], verbs: [get, list, watch, create, delete] }
+  - { apiGroups: [""], resources: [pods/log, configmaps], verbs: [get, list, watch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: volumes, namespace: hosting-storage }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: volumes }
+subjects: [{ kind: ServiceAccount, name: volumes, namespace: hosting-storage }]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: volumes, namespace: hosting-storage }
+data:
+  config.json: |
+    { "nodePathMap": [{ "node": "DEFAULT_PATH_FOR_NON_LISTED_NODES", "paths": ["/srv/volumes"] }] }
+  setup: |
+    #!/bin/sh
+    set -eu
+    on_node() { chroot /host /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
+    on_node mountpoint -q /srv/volumes || { echo "the volume disk is not mounted"; exit 1; }
+    mkdir -m 0777 "$VOL_DIR"
+    # The inode number of the folder is its quota id: unique as long as the folder exists.
+    id=$(on_node stat -c %i "$VOL_DIR")
+    on_node xfs_quota -x -c "project -s -p $VOL_DIR $id" /srv/volumes >/dev/null
+    # Also a limit on the number of files: one for every 8 KiB.
+    on_node xfs_quota -x -c "limit -p bhard=$VOL_SIZE_BYTES ihard=$((VOL_SIZE_BYTES / 8192)) $id" /srv/volumes
+    # Never hand out a volume without a limit.
+    [ "$(on_node xfs_quota -x -c "report -p -n -N -b -L $id -U $id" /srv/volumes | awk 'NF {print $4; exit}')" = $((VOL_SIZE_BYTES / 1024)) ] || { rmdir "$VOL_DIR"; echo "the quota was not set"; exit 1; }
+  teardown: |
+    #!/bin/sh
+    set -eu
+    on_node() { chroot /host /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
+    [ -d "$VOL_DIR" ] || exit 0
+    id=$(on_node stat -c %i "$VOL_DIR")
+    rm -rf "$VOL_DIR"
+    on_node xfs_quota -x -c "limit -p bhard=0 ihard=0 $id" /srv/volumes
+  helperPod.yaml: |
+    apiVersion: v1
+    kind: Pod
+    metadata: { name: helper-pod }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: helper-pod
+          image: docker.io/rancher/mirrored-library-busybox:1.37.0@sha256:101b4afd76732482eff9b95cae5f94bcf295e521fbec4e01b69c5421f3f3f3e5
+          imagePullPolicy: IfNotPresent
+          securityContext: { privileged: true }
+          resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { cpu: "1", memory: 64Mi } }
+          volumeMounts: [{ name: node, mountPath: /host }]
+      volumes: [{ name: node, hostPath: { path: / } }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: volumes, namespace: hosting-storage }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app.kubernetes.io/name: volumes } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: volumes } }
+    spec:
+      priorityClassName: system-node-critical
+      serviceAccountName: volumes
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: provisioner
+          image: docker.io/rancher/local-path-provisioner:v0.0.36@sha256:1eba82e9c386038b4af6d69cca7519fac738c28c42735ed48ce70c882ad0d80f
+          command: [local-path-provisioner, start, --config, /etc/config/config.json, --service-account-name, volumes, --configmap-name, volumes, --allow-unsafe-helper-pod-template]
+          env: [{ name: POD_NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }]
+          resources: { requests: { cpu: 10m, memory: 32Mi }, limits: { cpu: 500m, memory: 128Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: config, mountPath: /etc/config }]
+      volumes: [{ name: config, configMap: { name: volumes } }]
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: student-volumes
+  annotations: { storageclass.kubernetes.io/is-default-class: "true", defaultVolumeType: local }
+provisioner: rancher.io/local-path
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete

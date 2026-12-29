@@ -1,0 +1,18 @@
+# dependencies and build output
+node_modules/
+dist/
+coverage/
+*.log
+
+# secrets and local state: never committed
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+dev/.secrets/
+dev/.vm/
+dev/.vm-*
+
+# notes about a real installation never belong here (.github/check-public.sh)
+/notes/

@@ -1,0 +1,16 @@
+# Local k3d only: k3d nodes have no gVisor or Kata, so unsandboxed student pods are allowed with a warning.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: rental-sandbox-required
+spec:
+  policyName: rental-sandbox-required
+  validationActions: [Warn, Audit]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: build-sandbox-required
+spec:
+  policyName: build-sandbox-required
+  validationActions: [Warn, Audit]

@@ -1,0 +1,81 @@
+# The hosting backend's own namespace, identity and permissions.
+# Rental namespaces are created at run time, so the namespaced rights have to be cluster-wide. admission-policies.yaml narrows them
+# to namespaces this backend manages: even a compromised backend cannot write to kube-system or another tenant.
+# Deliberately missing: secrets get/list (it never reads them back), pods/exec, roles/rolebindings, nodes/proxy (it would allow running
+# commands in any pod; usage comes from nodes/stats instead). Reads cannot be narrowed by admission: pods and pod logs are readable cluster-wide.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hosting-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.32
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hosting-backend
+  namespace: hosting-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: hosting-backend
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["resourcequotas", "limitranges", "serviceaccounts", "services", "persistentvolumeclaims"]
+    verbs: ["get", "create", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["pods", "nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log", "nodes/stats"]
+    verbs: ["get"]
+  # Export jobs in rental namespaces and build jobs in hosting-builds.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "create", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "create", "patch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "create", "patch"]
+  # A sleeping app has no route of its own.
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "create", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: hosting-backend
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: hosting-backend }
+subjects:
+  - { kind: ServiceAccount, name: hosting-backend, namespace: hosting-system }
+---
+# App-name claims (one ConfigMap per name) live only in the backend's own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hosting-backend-claims
+  namespace: hosting-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hosting-backend-claims
+  namespace: hosting-system
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: hosting-backend-claims }
+subjects:
+  - { kind: ServiceAccount, name: hosting-backend, namespace: hosting-system }

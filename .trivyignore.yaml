@@ -1,0 +1,11 @@
+# Accepted findings, each limited to one file. Everything else still fails the build.
+misconfigurations:
+  - id: KSV-0041
+    paths: [deploy/rbac.yaml]
+    statement: The backend creates each app's Secret. It cannot read Secrets, and the admission policy hosting-backend-scope limits writes to rental namespaces (test/apiserver).
+  - id: KSV-0056
+    paths: [deploy/rbac.yaml]
+    statement: The backend creates each app's Service, Ingress and NetworkPolicy. The same admission policy limits this to rental namespaces (test/apiserver).
+  - id: KSV-0109
+    paths: [deploy/storage.yaml]
+    statement: False alarm. The finding is the setting "automountServiceAccountToken" (false) in a pod template; the ConfigMap holds no secret.

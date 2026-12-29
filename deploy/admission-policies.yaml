@@ -1,0 +1,172 @@
+# ValidatingAdmissionPolicies (Kubernetes 1.30+, built into k3s, no webhook to run).
+#
+# 1. hosting-backend-scope: the backend's service account may only write inside namespaces it manages (rental-*, labelled
+#    managed-by=hosting-backend), its own app-name claims, and build jobs in hosting-builds. It cannot adopt an existing namespace by labelling it, and cannot
+#    weaken the restricted pod security level.
+# 2. rental-workload-guard: for EVERY user (not only the backend), pods in rental namespaces carry no service account token,
+#    and services there are ClusterIP only. Pod Security "restricted" already forbids privileged, hostPath, hostNetwork, hostPID.
+# 3. rental-sandbox-required: pods in rental namespaces must use the gVisor/Kata RuntimeClass. Separate so local k3d (no sandbox
+#    runtime) can bind it with Warn instead of Deny (dev/sandbox-binding-warn.yaml).
+# 4. build-sandbox-required: the same for build pods.
+# 5. build-pod-guard: hosting-builds cannot use a stricter Pod Security level, because rootless BuildKit needs an unconfined seccomp
+#    profile. This policy forbids everything else that level would allow.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hosting-backend-scope
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["", "apps", "batch", "networking.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["*"]
+  matchConditions:
+    - name: is-hosting-backend
+      expression: request.userInfo.username == 'system:serviceaccount:hosting-system:hosting-backend'
+  variables:
+    - name: managed
+      expression: "'app.kubernetes.io/managed-by'"
+    - name: isNamespace
+      expression: request.resource.resource == 'namespaces'
+  validations:
+    - expression: >-
+        !variables.isNamespace ||
+        (request.name.startsWith('rental-') &&
+         (request.operation == 'CREATE' || oldObject.metadata.?labels[?variables.managed].orValue('') == 'hosting-backend') &&
+         (request.operation == 'DELETE' || (
+           object.metadata.?labels[?variables.managed].orValue('') == 'hosting-backend' &&
+           object.metadata.?labels[?'pod-security.kubernetes.io/enforce'].orValue('') == 'restricted')))
+      message: the hosting backend may only manage rental-* namespaces it created, with pod security restricted
+    - expression: >-
+        variables.isNamespace ||
+        (request.namespace == 'hosting-system'
+          ? (request.resource.resource == 'configmaps' && request.name.startsWith('app-'))
+          : request.namespace == 'hosting-builds'
+          ? (request.resource.resource == 'jobs' && request.name.startsWith('build-'))
+          : namespaceObject.metadata.?labels[?variables.managed].orValue('') == 'hosting-backend')
+      message: the hosting backend may only write inside namespaces it manages
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hosting-backend-scope
+spec:
+  policyName: hosting-backend-scope
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: rental-workload-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: { app.kubernetes.io/managed-by: hosting-backend }
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "services"]
+  validations:
+    - expression: >-
+        request.resource.resource != 'pods' || object.spec.?automountServiceAccountToken.orValue(true) == false
+      message: pods in rental namespaces must not mount a service account token
+    - expression: >-
+        request.resource.resource != 'services' || object.spec.?type.orValue('ClusterIP') == 'ClusterIP'
+      message: services in rental namespaces must be ClusterIP
+    - expression: >-
+        request.resource.resource != 'services' || !has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0
+      message: services in rental namespaces must not set externalIPs
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: rental-workload-guard
+spec:
+  policyName: rental-workload-guard
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: rental-sandbox-required
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: { app.kubernetes.io/managed-by: hosting-backend }
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: object.spec.?runtimeClassName.orValue('') in ['gvisor', 'kata']
+      message: pods in rental namespaces must run in the gVisor or Kata sandbox
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: build-sandbox-required
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: { kubernetes.io/metadata.name: hosting-builds }
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: object.spec.?runtimeClassName.orValue('') in ['gvisor', 'kata']
+      message: build pods must run in the gVisor or Kata sandbox
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: build-pod-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels: { kubernetes.io/metadata.name: hosting-builds }
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: containers
+      expression: object.spec.containers + object.spec.?initContainers.orValue([])
+  validations:
+    - expression: >-
+        !object.spec.?hostNetwork.orValue(false) && !object.spec.?hostPID.orValue(false) && !object.spec.?hostIPC.orValue(false) &&
+        object.spec.?automountServiceAccountToken.orValue(true) == false
+      message: build pods must not use host namespaces or a service account token
+    - expression: object.spec.?volumes.orValue([]).all(v, has(v.emptyDir) || (has(v.secret) && v.secret.secretName == 'registry-push'))
+      message: build pods may only mount scratch space and the registry push secret
+    - expression: >-
+        object.spec.?securityContext.?runAsNonRoot.orValue(false) &&
+        variables.containers.all(c, c.?securityContext.?runAsNonRoot.orValue(true) && c.?securityContext.?runAsUser.orValue(1000) != 0)
+      message: build pods must not run as root
+    - expression: >-
+        variables.containers.all(c, !c.?securityContext.?privileged.orValue(false) &&
+        c.?securityContext.?capabilities.?drop.orValue([]).exists(x, x == 'ALL') &&
+        c.?securityContext.?capabilities.?add.orValue([]).all(x, x in ['SETUID', 'SETGID']) &&
+        !has(c.securityContext.procMount))
+      message: build containers must not be privileged or have extra capabilities
+    - expression: >-
+        variables.containers.all(c, !c.?volumeMounts.orValue([]).exists(m, m.name == 'auth') || c.name == 'push')
+      message: only the push container may see the registry credentials
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: build-pod-guard
+spec:
+  policyName: build-pod-guard
+  validationActions: [Deny]

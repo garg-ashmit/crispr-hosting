@@ -1,0 +1,106 @@
+# The hosting backend itself. Applied by deploy/apply.sh, which fills in the @NAMES@ and makes the ConfigMap hosting-settings from the settings file.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: hosting-backend, namespace: hosting-system }
+data:
+  # The same in every installation. What differs is in the settings file (deploy/settings.env.example).
+  MAX_PROCESSES_NODE_LIMIT: "1024"
+  REGISTRY_PUSH_HOST: zot.hosting-registry.svc:5000
+  REGISTRY_PULL_HOST: registry.hosting.internal
+  # Plain HTTP inside the cluster; the login is limited to rentals/**.
+  REGISTRY_INSECURE: "1"
+  REGISTRY_USERNAME: backend
+  TLS_CERT_FILE: /tls/tls.crt
+  TLS_KEY_FILE: /tls/tls.key
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: hosting-backend, namespace: hosting-system }
+spec:
+  replicas: 1
+  # The new version must be ready before the old one stops. A version that does not start changes nothing for the core.
+  strategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  progressDeadlineSeconds: 240
+  selector: { matchLabels: { app.kubernetes.io/name: hosting-backend } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: hosting-backend }
+      # New settings or a new certificate replace the pod.
+      annotations: { crisper.homes/settings: "@CHECKSUM@" }
+    spec:
+      serviceAccountName: hosting-backend
+      terminationGracePeriodSeconds: 30
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      initContainers:
+        # Migrations are backward compatible and take a lock, so running them before each start is safe.
+        - name: migrate
+          image: "@IMAGE@"
+          command: [node, dist/migrate.js]
+          env: [{ name: DATABASE_MIGRATE_URL, valueFrom: { secretKeyRef: { name: hosting-backend-migrate, key: DATABASE_MIGRATE_URL } } }]
+          resources: &small { requests: { cpu: 50m, memory: 128Mi }, limits: { cpu: "1", memory: 384Mi } }
+          securityContext: &locked { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+      containers:
+        - name: backend
+          image: "@IMAGE@"
+          envFrom:
+            - configMapRef: { name: hosting-backend }
+            - configMapRef: { name: hosting-settings }
+            # DATABASE_URL, REGISTRY_PASSWORD, STUDENT_DB_ADMIN_URL, and with deploy/set-secret.sh AMQP_URL and S3_*.
+            - secretRef: { name: hosting-backend }
+          ports: [{ name: api, containerPort: 8080 }, { name: upload, containerPort: 8081 }, { name: waker, containerPort: 8082 }, { name: core, containerPort: 8443 }]
+          livenessProbe: { httpGet: { path: /healthz, port: api }, periodSeconds: 15 }
+          readinessProbe: { httpGet: { path: /readyz, port: api }, periodSeconds: 10, timeoutSeconds: 5 }
+          resources: *small
+          securityContext: *locked
+          volumeMounts: [{ name: tls, mountPath: /tls, readOnly: true }]
+      volumes: [{ name: tls, secret: { secretName: hosting-tls } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: hosting-backend, namespace: hosting-system }
+spec:
+  selector: { app.kubernetes.io/name: hosting-backend }
+  ports: [{ name: api, port: 8080 }, { name: upload, port: 8081 }, { name: waker, port: 8082 }]
+---
+# The only way in for the core, which runs on another machine: https://<address of this VM>:30443, with the certificate of deploy/make-secrets.sh.
+# Local keeps the caller's address, so the policy below can check it.
+apiVersion: v1
+kind: Service
+metadata: { name: hosting-core, namespace: hosting-system }
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector: { app.kubernetes.io/name: hosting-backend }
+  ports: [{ name: core, port: 8443, targetPort: 8443, nodePort: 30443 }]
+---
+# Every student address without a route of its own: asleep, being built, stopped, unknown (src/waker.ts). Priority 1: a site's own route wins.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: waker
+  namespace: hosting-system
+  annotations: { traefik.ingress.kubernetes.io/router.priority: "1" }
+spec:
+  ingressClassName: traefik
+  tls: [{ hosts: ["*.@APPS_DOMAIN@"] }]
+  rules:
+    - host: "*.@APPS_DOMAIN@"
+      http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: hosting-backend, port: { name: waker } } } }] }
+---
+# Student namespaces: the upload port only, and there only export pods (their own egress policy). The ingress controller: the waker only.
+# The core's machine: the API over TLS only. Port 8080 (health checks) answers nobody but the node itself.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: hosting-backend, namespace: hosting-system }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: hosting-backend } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ namespaceSelector: { matchLabels: { app.kubernetes.io/managed-by: hosting-backend } } }]
+      ports: [{ protocol: TCP, port: 8081 }]
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: traefik } }
+      ports: [{ protocol: TCP, port: 8082 }]
+    - from: [{ ipBlock: { cidr: "@CORE_CIDR@" } }]
+      ports: [{ protocol: TCP, port: 8443 }]

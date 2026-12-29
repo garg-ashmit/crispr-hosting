@@ -1,0 +1,102 @@
+HOSTING - RUNBOOK
+=====================================================================================================
+Students give a git address; this service builds it and runs it at <app>.<APPS_DOMAIN>. It needs a machine of its own, best a virtual one: Debian 13, k3s, gVisor.
+No user interface. Only rental-service calls it. How it works inside: README.md. Lines with VM$ are typed in the VM; a test in GitHub runs exactly these lines.
+
+=== WHAT RUNS IN THE VM
+  k3s namespace       what
+  hosting-system      the backend (API, builder control, clean-up) and its own PostgreSQL "hosting"
+  hosting-databases   PostgreSQL for the students' apps
+  hosting-registry    Zot: the images built from students' code
+  hosting-builds      one short job per build
+  hosting-storage     makes volumes with an enforced size on the second disk (/srv/volumes)
+  rental-<id>         one per student app
+  kube-system         Traefik (ports 80 and 443: the student sites), DNS
+  Ports of the VM: 30443 API for rental-service (HTTPS, only from CORE_CIDR) | 80, 443 student sites | 22 administration.
+  6443 and 10250 (k3s itself) also listen: the host's firewall must keep them closed.
+
+START FROM NOTHING
+  Needs: the VM with an EMPTY second disk, internet on 443 and 80, and the commit to install. Takes about 10 minutes.
+  1  The files, from your computer, in this folder. They must belong to root, because the scripts run as root:
+       git archive <commit> | ssh <machine> 'sudo mkdir -p /srv/apps/hosting && sudo tar -x --no-same-owner --no-same-permissions -C /srv/apps/hosting'
+  2  The machine. <disk> is the empty second disk (lsblk shows it, for example /dev/sdb); it is formatted. A disk with anything on it is refused.
+       VM$ sudo VOLUME_DISK=<disk> /srv/apps/hosting/deploy/node/install.sh
+  3  The settings. Every line is explained in the file. <domain> is the domain of the student sites, never one of the sign-in's.
+       VM$ sudo mkdir -p -m 700 /etc/crisper/hosting
+       VM$ sudo cp /srv/apps/hosting/deploy/settings.env.example /etc/crisper/hosting/settings.env
+       VM$ sudo sed -i 's/^APPS_DOMAIN=.*/APPS_DOMAIN=<domain>/' /etc/crisper/hosting/settings.env
+     Also change in it: OIDC_ISSUER, OIDC_JWKS_URI, CORE_CIDR, API_HOST, EGRESS_DENY_CIDRS (the public address of this machine), IMAGE_REPO. The examples there fit nobody.
+  4  The image. Built here. With a package made by the release workflow leave this line out: step 6 fetches it (a private package first needs: sudo podman login ghcr.io).
+       VM$ sudo /srv/apps/hosting/deploy/build-image.sh <commit>
+  5  Passwords and certificates, made here, never shown.
+       VM$ sudo /srv/apps/hosting/deploy/make-secrets.sh <commit>
+  6  Start. It ends with "ready", or says what is wrong.
+       VM$ sudo /srv/apps/hosting/deploy/release.sh <commit> none
+       VM$ echo <commit> | sudo tee /srv/apps/hosting/DEPLOYED
+  7  First backup, then a look at everything that runs. It must say OK.
+       VM$ sudo /srv/apps/hosting/deploy/backup.sh
+       VM$ sudo /srv/apps/hosting/deploy/check.sh
+  Then, with others:
+  8  rental-service gets /etc/crisper/hosting/tls/tls.crt (a certificate, no secret) as NODE_EXTRA_CA_CERTS and BACKEND_HOSTING_URL=https://<API_HOST>:30443
+  9  Broker, when its user exists:  sudo /srv/apps/hosting/deploy/set-secret.sh AMQP_URL       Exports: S3_ENDPOINT in the settings, then set-secret.sh for the two keys
+  10 The real certificate for *.<domain>: put it in place of /etc/crisper/hosting/tls/sites.crt and sites.key, then step 6 again
+  11 The isolation suite on this machine:  sudo /srv/apps/hosting/deploy/test-isolation.sh       Without a pass no student gets in and BUILDS_ENABLED stays 0.
+
+=== EVERY DAY
+  Is all well              sudo /srv/apps/hosting/deploy/check.sh
+  A new version            files as in step 1, then release.sh <new commit> <old commit>. If it does not start, the old one keeps running.
+  Back to the old version  release.sh <old commit> <new commit>. The database needs nothing: migrations only add.
+  A changed setting        edit settings.env, then release.sh <running commit> none
+  Log of the backend       sudo k3s kubectl logs -n hosting-system deployment/hosting-backend --tail=100
+  Security updates         apt upgrade as usual, then reboot. Everything comes back by itself in about 2 minutes. k3s and gVisor: versions at the top of deploy/node/install.sh, run it again.
+
+=== EMERGENCY
+  Stop one app             in rental-service (admin). Without it:  sudo k3s kubectl scale -n rental-<id> deployment/app --replicas=0    (the backend starts it again at the next change)
+  Which student is it      sudo k3s kubectl get ns rental-<id> --show-labels     (owner-sub is the user id at the sign-in)
+  Stop all new builds      BUILDS_ENABLED=0 in settings.env, release.sh
+  Stop everything          sudo systemctl stop k3s && sudo k3s-killall.sh  if present, else reboot after  sudo systemctl disable k3s     Data stays on /srv/volumes.
+  The volume disk is full  df -h /srv/volumes. The registry is limited to 20 GiB, each app to its plan. Delete old --full backups first (they are on the system disk).
+
+=== WHAT HAPPENS AT THE LIMIT
+  memory of an app         the app is ended and started again; nobody else notices       processes: more are refused
+  volume of an app         "no space left" for that app only                             temporary files: the pod is replaced
+  its database             over the size: read-only. Over twice the size: no login until something is deleted (an export still works)
+  memory of the machine    a new or waking app waits: "The server is full right now"      apps: MAX_APPS (50, or 400 when idle sites sleep)
+  builds                   2 at a time, the rest wait; 20 a day per app, then 429; 15 minutes, 2 GiB of memory, 8 GiB of disk each
+
+=== SECRETS (names; none is ever in git, a chat or a log)
+  name                                                        made by            changed by
+  hosting-postgres: super, app, migrate                       make-secrets.sh    rotate-secrets.sh
+  DATABASE_URL, DATABASE_MIGRATE_URL, STUDENT_DB_ADMIN_URL    make-secrets.sh    rotate-secrets.sh
+  student-postgres: password                                  make-secrets.sh    rotate-secrets.sh
+  registry logins builder, puller, backend                    make-secrets.sh    rotate-secrets.sh
+  tls/tls.key (API), tls/sites.key (student sites)            make-secrets.sh    delete the .crt and .key, make-secrets.sh, release.sh; give rental-service the new tls.crt
+  AMQP_URL                                                    the broker         set-secret.sh AMQP_URL
+  S3_ACCESS_KEY, S3_SECRET_KEY                                the object store   set-secret.sh
+  each student app's database password                        the backend        by itself when the app is made
+  Files: /etc/crisper/hosting (root only). In k3s they are encrypted at rest.
+
+=== BACKUP
+  Every night at 02:30 (hosting-backup.timer) into /var/backups/hosting, 7 days: the list of apps with their settings, claims and variables, the backend's
+  database, all student databases. The files of the apps (/data) and the images are only in a copy of the whole machine, which you make yourself: that copy must include the SECOND disk.
+  By hand, before a move:  sudo /srv/apps/hosting/deploy/backup.sh --full       has everything. Tell students that this is for a broken server, not for their mistakes.
+  The folder holds the students' variables: treat it like a password.
+
+=== RESTORE ON AN EMPTY MACHINE
+  1  START FROM NOTHING, steps 1 to 7
+  2  copy one backup folder into the VM, for example to /root/backup
+  3  sudo /srv/apps/hosting/deploy/restore.sh /root/backup       checks the copy first and refuses a machine that already has apps
+  The apps come back by themselves within minutes. A nightly backup (without --full) has no images: students press "Deploy again", and /data is empty.
+  New passwords are fine: the students' own database logins are part of the backup.
+
+=== WHAT IS STORED ABOUT PEOPLE
+  owner_sub (the user id at the sign-in, no name, no mail) with each app; build logs 30 days, build records and usage 90 days; exports 7 days. After a deletion only the id,
+  the app's name and two dates stay, so that an id is never used twice. No addresses of visitors are logged. Deleting a person: rental-service calls DELETE for each
+  rental, which removes the app, volume, database, images and variables at once (backups: gone after 7 days here).
+
+=== NEEDS
+  Internet, for the machine and the builds: github.com, objects.githubusercontent.com, release-assets.githubusercontent.com, storage.googleapis.com, deb.debian.org,
+    security.debian.org, registry-1.docker.io, auth.docker.io, production.cloudflare.docker.com, mirror.gcr.io, quay.io and its cdn, ghcr.io, pkg-containers.githubusercontent.com,
+    registry.npmjs.org, dl-cdn.alpinelinux.org. Builds and student apps go wherever the student's code goes (80 and 443 through the host).
+  Inside: the keys of the sign-in (OIDC_JWKS_URI), the RabbitMQ broker and the S3 object store, when you use them.
+  Size: see MEASURED in README.md.

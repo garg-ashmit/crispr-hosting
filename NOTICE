@@ -1,0 +1,5 @@
+The name CRISPR belongs to the student club; the MIT licence gives no right to it. This repository contains no logo.
+
+Programs that are downloaded when you build, install or test this, and are not part of this repository; each keeps its own licence:
+k3s (with Traefik), gVisor, local-path-provisioner, Zot, BuildKit, Skopeo, Alpine git, curl, PostgreSQL, Node.js and the npm packages in package-lock.json;
+only for tests: Debian, k3d, kube-apiserver and etcd, RabbitMQ, Garage, and the public example repositories named in test/cluster.

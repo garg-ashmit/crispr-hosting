@@ -1,0 +1,97 @@
+# Private image registry (Zot) inside the student zone. Push: builder only. Pull: the nodes only (k3s registries.yaml maps
+# registry.hosting.internal to the fixed service address below, with the pull login). Delete: the hosting backend.
+# Users come from the Secret registry-users (deploy/make-secrets.sh).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hosting-registry
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.32
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: zot, namespace: hosting-registry }
+data:
+  config.json: |
+    {
+      "distSpecVersion": "1.1.1",
+      "storage": { "rootDirectory": "/var/lib/registry", "gc": true, "gcDelay": "1h", "gcInterval": "6h", "dedupe": true },
+      "http": {
+        "address": "0.0.0.0", "port": "5000",
+        "auth": { "htpasswd": { "path": "/auth/htpasswd" }, "failDelay": 2 },
+        "accessControl": {
+          "repositories": {
+            "rentals/**": {
+              "policies": [
+                { "users": ["builder"], "actions": ["read", "create", "update"] },
+                { "users": ["puller"], "actions": ["read"] },
+                { "users": ["backend"], "actions": ["read", "delete"] }
+              ],
+              "defaultPolicy": []
+            }
+          }
+        }
+      },
+      "log": { "level": "warn" }
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: zot, namespace: hosting-registry }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 20Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: zot, namespace: hosting-registry }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app.kubernetes.io/name: zot } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: zot } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: zot
+          image: ghcr.io/project-zot/zot-linux-amd64:v2.1.22@sha256:46f688dc26315a35a247e1784368829e66a67bf91de94c7d8d1645044fac1d5b
+          args: [serve, /etc/zot/config.json]
+          ports: [{ containerPort: 5000 }]
+          readinessProbe: { tcpSocket: { port: 5000 }, periodSeconds: 5 }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { cpu: "1", memory: 512Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: config, mountPath: /etc/zot }
+            - { name: users, mountPath: /auth }
+            - { name: data, mountPath: /var/lib/registry }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: config, configMap: { name: zot } }
+        - { name: users, secret: { secretName: registry-users } }
+        - { name: data, persistentVolumeClaim: { claimName: zot } }
+        - { name: tmp, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: zot, namespace: hosting-registry }
+spec:
+  # Fixed, because the nodes' registries.yaml points to it. Inside k3s' default service range.
+  clusterIP: 10.43.0.50
+  selector: { app.kubernetes.io/name: zot }
+  ports: [{ port: 5000, targetPort: 5000 }]
+---
+# Pods: only builds and the backend. The node itself (image pulls) is never blocked by a NetworkPolicy on the same node.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: zot, namespace: hosting-registry }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: hosting-builds } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: hosting-system } }
+      ports: [{ protocol: TCP, port: 5000 }]

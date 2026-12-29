@@ -1,0 +1,81 @@
+# The long tests, started by hand (Actions, cluster, Run workflow): about 35 minutes. Needed before a release and after a change to manifests, permissions or anything that builds pods.
+# "isolation" runs in k3d, which has no sandbox and no volume sizes. "gvisor" runs in a virtual machine set up like a real server. A server needs its own run too: deploy/test-isolation.sh.
+name: cluster
+on:
+  workflow_dispatch:
+    inputs:
+      ghcr_commit: { description: "Also release this commit's image from this repository's public package (after the release workflow made it)", required: false }
+permissions:
+  contents: read
+# github.com answers on port 443 and also on 22: the first must work from a student app, the second must not.
+env: { INTERNET_PROBE_HOST: github.com }
+jobs:
+  isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: { CONTAINER_ENGINE: docker }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Install k3d
+        run: |
+          curl -fsSL --retry 6 --retry-all-errors -o k3d https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64
+          echo "06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0  k3d" | sha256sum -c
+          sudo install k3d /usr/local/bin/k3d && rm k3d
+      # Ubuntu forbids the user namespaces that rootless BuildKit needs. This machine is thrown away after the job.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: dev/k3d-up.sh
+      - run: dev/test-pg.sh
+      - run: set -a; . dev/.secrets/backend.env; npm run test:cluster
+      - if: failure()
+        run: KUBECONFIG=dev/.secrets/kubeconfig kubectl get pods,events -A; KUBECONFIG=dev/.secrets/kubeconfig kubectl logs -n hosting-system deployment/hosting-backend --tail=60
+
+  # In the VM that imitates the server (Debian 13, processor without AVX2, k3s, gVisor, a second disk), installed by following RUNBOOK.txt.
+  #   suite      the isolation suite and the whole journey of an app
+  #   rehearsal  lost machine and restore on an empty one, reboot, broken release, going back, new passwords
+  gvisor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: { part: [suite, rehearsal] }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Prepare for the VM (this machine is thrown away after the job)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get -qq update && sudo apt-get -qq install -y qemu-system-x86 qemu-utils genisoimage >/dev/null
+          sudo chmod 666 /dev/kvm
+          MEMORY=5632; [ "$(free -m | awk '/^Mem/{print $2}')" -lt 12000 ] || MEMORY=9216
+          echo "VM_MEMORY_MIB=$MEMORY" >> "$GITHUB_ENV"; echo "VM_CPUS=$(nproc)" >> "$GITHUB_ENV"
+          nproc; free -m; df -h /
+      - run: dev/vm-up.sh
+      - run: dev/test-pg.sh
+      - if: matrix.part == 'suite'
+        run: set -a; . dev/.secrets/backend.env; E2E=1 npm run test:cluster
+      - if: matrix.part == 'suite'
+        name: The running system
+        run: |
+          dev/vm-ssh.sh 'sudo /srv/apps/hosting/deploy/backup.sh && sudo /srv/apps/hosting/deploy/check.sh'
+          dev/vm-ssh.sh 'free -m; df -h / /srv/volumes; sudo ss -tlnp | grep -v 127.0.0; sudo k3s crictl stats 2>/dev/null'
+      - if: matrix.part == 'suite'
+        name: The isolation suite run on the machine itself, as on the server
+        run: dev/vm-ssh.sh 'sudo CORE_TARGETS="http://10.0.2.2:8088/ https://10.0.2.15:30443/healthz" /srv/apps/hosting/deploy/test-isolation.sh'
+      - if: matrix.part == 'rehearsal'
+        run: dev/rehearse.sh
+      - if: matrix.part == 'rehearsal' && inputs.ghcr_commit != ''
+        name: The scanned image from GHCR, released like on the server
+        env: { TAG: "${{ inputs.ghcr_commit }}" }
+        run: |
+          [[ "$TAG" =~ ^[0-9a-f]{40}$ ]]
+          dev/vm-ssh.sh "sudo podman rmi -af >/dev/null; sudo sed -i 's#^IMAGE_REPO=.*#IMAGE_REPO=ghcr.io/${GITHUB_REPOSITORY,,}#' /etc/crisper/hosting/settings.env; sudo /srv/apps/hosting/deploy/release.sh $TAG none && sudo /srv/apps/hosting/deploy/check.sh"
+      - if: failure()
+        run: |
+          dev/vm-ssh.sh 'free -m; df -h / /srv/volumes; sudo journalctl -u k3s --no-pager | grep -E " [EF][0-9]{4} " | tail -15; sudo dmesg | tail -10
+            k() { sudo k3s kubectl "$@"; }; k get pods,pvc -A; k get events -A --sort-by=.lastTimestamp | tail -40
+            k logs -n hosting-storage deployment/volumes --tail=40; k logs -n hosting-system deployment/hosting-backend --all-containers --tail=60' || true

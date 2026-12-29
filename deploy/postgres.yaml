@@ -1,0 +1,68 @@
+# The backend's own database "hosting" (events, usage, builds, exports) with its roles. Student databases are elsewhere: student-db.yaml.
+# Only the backend can reach it.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: hosting-postgres, namespace: hosting-system }
+data:
+  init.sh: |
+    set -eu
+    psql -v ON_ERROR_STOP=1 -U postgres <<SQL
+    CREATE ROLE hosting_migrate LOGIN PASSWORD '$MIGRATE_PASSWORD';
+    CREATE ROLE hosting_app LOGIN PASSWORD '$APP_PASSWORD';
+    CREATE DATABASE hosting OWNER hosting_migrate;
+    REVOKE ALL ON DATABASE hosting FROM PUBLIC;
+    GRANT CONNECT ON DATABASE hosting TO hosting_app;
+    \c hosting
+    ALTER SCHEMA public OWNER TO hosting_migrate;
+    GRANT USAGE ON SCHEMA public TO hosting_app;
+    ALTER DEFAULT PRIVILEGES FOR ROLE hosting_migrate IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO hosting_app;
+    ALTER DEFAULT PRIVILEGES FOR ROLE hosting_migrate IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO hosting_app;
+    SQL
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: hosting-postgres, namespace: hosting-system }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 10Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: hosting-postgres, namespace: hosting-system }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app.kubernetes.io/name: hosting-postgres } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: hosting-postgres } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 70, runAsGroup: 70, fsGroup: 70, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+          env:
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            - { name: POSTGRES_PASSWORD, valueFrom: { secretKeyRef: { name: hosting-postgres, key: super } } }
+            - { name: APP_PASSWORD, valueFrom: { secretKeyRef: { name: hosting-postgres, key: app } } }
+            - { name: MIGRATE_PASSWORD, valueFrom: { secretKeyRef: { name: hosting-postgres, key: migrate } } }
+          readinessProbe: { exec: { command: [pg_isready, -h, 127.0.0.1, -U, postgres, -d, hosting] }, periodSeconds: 3 }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { cpu: "1", memory: 512Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }, { name: run, mountPath: /var/run/postgresql }, { name: tmp, mountPath: /tmp }, { name: init, mountPath: /docker-entrypoint-initdb.d }]
+      volumes: [{ name: data, persistentVolumeClaim: { claimName: hosting-postgres } }, { name: run, emptyDir: {} }, { name: tmp, emptyDir: {} }, { name: init, configMap: { name: hosting-postgres } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: hosting-postgres, namespace: hosting-system }
+spec: { selector: { app.kubernetes.io/name: hosting-postgres }, ports: [{ port: 5432 }] }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: hosting-postgres, namespace: hosting-system }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: hosting-postgres } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ podSelector: { matchLabels: { app.kubernetes.io/name: hosting-backend } } }]
+      ports: [{ protocol: TCP, port: 5432 }]

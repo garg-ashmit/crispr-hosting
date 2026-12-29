@@ -1,0 +1,10 @@
+node_modules
+dist
+test
+dev
+deploy
+.env
+.env.*
+*.md
+*.txt
+templates

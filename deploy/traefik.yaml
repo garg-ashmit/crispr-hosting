@@ -1,0 +1,5 @@
+# The certificate for all student sites (*.<APPS_DOMAIN>): every route without its own certificate uses it.
+apiVersion: traefik.io/v1alpha1
+kind: TLSStore
+metadata: { name: default, namespace: kube-system }
+spec: { defaultCertificate: { secretName: student-sites } }

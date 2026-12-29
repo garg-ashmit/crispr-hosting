@@ -1,0 +1,204 @@
+/**
+ * The whole journey against the backend running in the local cluster, through its real API: build from git, serve, store, export, meter, delete.
+ * Needs the internet (git, base images), so it only runs with E2E=1. Adds a key server and a Garage (S3) to the throwaway cluster.
+ */
+import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:https';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DOMAIN, SYS, apply, auth, boxed, built, call, deployment, forward, inside, kubectl, secrets, service, settings, sh, sleep, start, stopForwards, until, visit as visitApp } from './api.js';
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const GIT_URL = process.env.E2E_GIT_URL ?? 'https://github.com/traefik/whoami';
+/** Public projects of others WITHOUT a Dockerfile, pinned to a commit. */
+const NO_DOCKERFILE = [
+  { stack: 'static', url: 'https://github.com/mdn/beginner-html-site-styled', ref: 'ce5b1ceef4a83bd7fcb69571a0c8bfbc2e7b4129', text: 'Mozilla' },
+  { stack: 'flask', url: 'https://github.com/render-examples/flask-hello-world', ref: 'facfc73c44b35d00bb1f72e8986f0ea47cab0755', text: 'Hello, World!' },
+  { stack: 'node', url: 'https://github.com/render-examples/express-hello-world', ref: '039c34770852fb07cef7f9f0f8534c5de408b207', text: 'Hello from Render' },
+];
+const id = randomUUID();
+const ns = `rental-${id}`;
+const app = `e2e-${id.slice(0, 6)}`;
+const s3Key = { id: `GK${randomBytes(12).toString('hex')}`, secret: randomBytes(32).toString('hex') };
+let s3: S3Client;
+const visit = (name = app) => visitApp(name);
+const inVm = process.env.STORAGE_CLASS === 'student-volumes';
+
+describe.runIf(process.env.E2E === '1')('a student app from git to deletion', () => {
+  beforeAll(async () => {
+    const garage = 'metadata_dir="/var/lib/garage/meta"\ndata_dir="/var/lib/garage/data"\ndb_engine="sqlite"\nreplication_factor=1\nrpc_bind_addr="[::]:3901"\nrpc_public_addr="127.0.0.1:3901"\n[s3_api]\ns3_region="garage"\napi_bind_addr="[::]:3900"\nroot_domain=".s3.garage"\n';
+    await kubectl('delete', 'deployment', '-n', SYS, 'e2e-garage', '--ignore-not-found');
+    await apply(
+      { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: 'e2e-garage', namespace: SYS }, data: { 'garage.toml': garage } },
+      deployment('e2e-garage', {
+        containers: [{ name: 'c', image: 'docker.io/dxflrs/garage:v1.0.1@sha256:a5706cf1f3d7b349ac5133ec59ad8181b709270b75e5f2fa7b3e1a5c07d67137', env: [{ name: 'GARAGE_RPC_SECRET', value: randomBytes(32).toString('hex') }], ...boxed, readinessProbe: { tcpSocket: { port: 3900 } }, volumeMounts: [{ name: 'c', mountPath: '/etc/garage.toml', subPath: 'garage.toml' }, { name: 'd', mountPath: '/var/lib/garage' }] }],
+        volumes: [{ name: 'c', configMap: { name: 'e2e-garage' } }, { name: 'd', emptyDir: {} }],
+      }),
+      service('e2e-garage', 3900),
+    );
+    await kubectl('rollout', 'status', '-n', SYS, 'deployment/e2e-garage', '--timeout=120s');
+    const garageCli = (...a: string[]) => kubectl('exec', '-n', SYS, 'deployment/e2e-garage', '--', '/garage', ...a);
+    const node = (await garageCli('node', 'id', '-q')).split('@')[0]!;
+    await garageCli('layout', 'assign', '-z', 'dc1', '-c', '1G', node);
+    await garageCli('layout', 'apply', '--version', '1');
+    await garageCli('bucket', 'create', 'exports');
+    await garageCli('key', 'import', '--yes', s3Key.id, s3Key.secret);
+    await garageCli('bucket', 'allow', '--read', '--write', 'exports', '--key', s3Key.id);
+    await kubectl('patch', 'secret', 'hosting-backend', '-n', SYS, '--type=merge', '-p', JSON.stringify({ stringData: { S3_ACCESS_KEY: s3Key.id, S3_SECRET_KEY: s3Key.secret } }));
+    await start({ S3_ENDPOINT: `http://e2e-garage.${SYS}.svc:3900`, USAGE_INTERVAL_SECONDS: '15', IDLE_SLEEP_MINUTES: '0' });
+    s3 = new S3Client({ endpoint: await forward('service/e2e-garage', 3900), region: 'garage', forcePathStyle: true, credentials: { accessKeyId: s3Key.id, secretAccessKey: s3Key.secret } });
+  });
+  afterAll(async () => {
+    await call('DELETE', `rentals/${id}`).catch(() => undefined);
+    stopForwards();
+  });
+
+  const body = { owner_sub: randomUUID(), plan: { cpu_millicores: 500, memory_mib: 256, storage_gib: 1, max_processes: 128, egress_mbps: 10, extra: { database_mib: 50 } }, spec: { app, git_url: GIT_URL, env: { WHOAMI_PORT_NUMBER: '8080' } } };
+
+  it('builds the repository and runs it', async () => {
+    const r = await call('PUT', `rentals/${id}`, body);
+    expect(r.status, r.text).toBe(202);
+    expect(r.json.state).toBe('pending');
+    const { build, log } = await built(id);
+    expect(build).toMatchObject({ state: 'succeeded', commit_sha: expect.stringMatching(/^[0-9a-f]{40}$/) });
+    expect(log).toContain('--- build');
+  }, 960_000);
+
+  it('serves it at its address, and shows its log', async () => {
+    expect(await until('the page', 30, async () => { const v = await visit(); return v.endsWith('200') && v; })).toContain('Hostname: app-');
+    expect((await call('GET', `rentals/${id}/logs`)).text).toMatch(/8080/);
+  });
+
+  it('keeps files and a database, and exports both', async () => {
+    await inside(ns, 'echo hello > /data/hello.txt && psql "$DATABASE_URL" -c "CREATE TABLE t AS SELECT 4242 AS answer"');
+    const x = (await call('POST', `rentals/${id}/export`)).json;
+    const done = await until('the export', 180, async () => { const v = (await call('GET', `rentals/${id}/exports/${x.export_id}`)).json; return v.state !== 'running' && v; });
+    expect(done).toMatchObject({ state: 'ready', bucket: 'exports' });
+    const dir = mkdtempSync(path.join(tmpdir(), 'e2e-'));
+    try {
+      const o = await s3.send(new GetObjectCommand({ Bucket: 'exports', Key: done.key }));
+      writeFileSync(`${dir}/x.tgz`, await o.Body!.transformToByteArray());
+      const show = async (f: string) => (await sh('tar', ['-xzOf', `${dir}/x.tgz`, f])).stdout;
+      expect(await show('data/hello.txt')).toBe('hello\n');
+      expect(await show('database/dump.sql')).toContain('4242');
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+
+  it.runIf(inVm)('a volume cannot hold more than the plan, and is usable again after cleaning up', async () => {
+    // Piece by piece: unwritten data counts as memory. The limit on the number of files is set by the same command (deploy/storage.yaml).
+    const out = await inside(ns, 'mkdir /data/fill; i=0; while [ $i -lt 24 ]; do dd if=/dev/zero of=/data/fill/$i bs=1M count=50 conv=fsync 2>&1 | grep -v records || true; i=$((i+1)); done; echo "used=$(du -sm /data/fill | cut -f1)"; rm -rf /data/fill; echo ok > /data/again && cat /data/again && rm /data/again');
+    expect(out).toMatch(/No space left|quota exceeded/i);
+    const used = Number(/used=(\d+)/.exec(out)![1]);
+    expect(used).toBeGreaterThan(900);
+    expect(used).toBeLessThanOrEqual(1024);
+    expect(out).toMatch(/ok$/);
+  });
+
+  it('meters what the app used', async () => {
+    const u = await until('a usage sample', 90, async () => (await call('GET', 'usage?since=2026-01-01T00:00:00Z')).json.items.find((i: any) => i.rental_id === id && i.seconds_running > 20 && i.egress_bytes > 0));
+    expect(u).toMatchObject({ owner_sub: body.owner_sub, storage_bytes: 1024 ** 3 });
+    expect(u.cpu_seconds).toBeGreaterThan(0);
+    expect(u.cpu_seconds).toBeLessThan(u.seconds_running);
+    expect(u.memory_byte_seconds).toBeGreaterThan(1e6);
+  });
+
+  it('changes the environment, stops, and starts again', async () => {
+    expect((await call('PATCH', `rentals/${id}/env`, { set: { WHOAMI_NAME: 'changed-name' } })).status).toBe(202);
+    await until('the new name', 120, async () => (await visit()).includes('changed-name'));
+    expect((await call('POST', `rentals/${id}/suspend`)).json.state).toBe('suspended');
+    await until('the app to stop', 60, async () => !(await visit()).endsWith('200'));
+    await call('POST', `rentals/${id}/resume`);
+    await until('the app to return', 120, async () => (await visit()).endsWith('200'));
+  });
+
+  it('deploys again: up during the build, a short pause when the new version takes over', async () => {
+    const again = await call('POST', `rentals/${id}/builds`);
+    expect(again.status, again.text).toBe(202);
+    const down: number[] = [];
+    const end = await until('the second build', 900, async () => {
+      if (!(await visit()).endsWith('200')) down.push(Date.now());
+      const b = (await call('GET', `rentals/${id}/builds`)).json.items.find((x: any) => x.id === again.json.id);
+      return ['succeeded', 'failed'].includes(b.state) && b;
+    });
+    expect(end).toMatchObject({ state: 'succeeded', stack: 'dockerfile' });
+    await until('the new version', 90, async () => { const ok = (await visit()).endsWith('200'); if (!ok) down.push(Date.now()); return ok; });
+    const pause = down.length ? (down.at(-1)! - down[0]!) / 1000 : 0;
+    console.log(`pause: about ${Math.round(pause)} s`);
+    expect(pause).toBeLessThan(60);
+  }, 960_000);
+
+  it('sleeps when nobody visits it, and the next visit wakes it', async () => {
+    const replicas = () => kubectl('get', 'deployment', 'app', '-n', ns, '-o', 'jsonpath={.spec.replicas}');
+    await settings({ IDLE_SLEEP_MINUTES: '1' });
+    try {
+      // Visited: stays awake for longer than the limit.
+      for (const end = Date.now() + 100_000; Date.now() < end; await sleep(5000)) expect(await visit()).toMatch(/200$/);
+      await until('the app to sleep', 200, async () => (await replicas()) === '0');
+      expect((await call('GET', `rentals/${id}`)).json).toMatchObject({ state: 'running', message: expect.stringMatching(/asleep/) });
+      await until('its pod to stop', 60, async () => !(await kubectl('get', 'pods', '-n', ns, '-l', 'crisper.homes/component=app', '-o', 'name')));
+      const from = Date.now();
+      expect(await until('the waiting page', 20, async () => { const v = await visit(); return v.includes('waking up') && v; })).toMatch(/503$/);
+      await until('the app itself', 90, async () => { const v = await visit(); return v.endsWith('200') && v.includes('Hostname: app-'); });
+      console.log(`MEASURED wake: ${Math.round((Date.now() - from) / 1000)} s from the first visit to the page`);
+    } finally {
+      await settings({ IDLE_SLEEP_MINUTES: '0' });
+    }
+  });
+
+  it.runIf(inVm)('the core reaches the API over TLS, and no other machine does', async () => {
+    const ask = (token?: string) => new Promise<number>((resolve, reject) => {
+      request({ host: '127.0.0.1', port: 30443, servername: 'hosting.example.org', ca: readFileSync(path.join(secrets, 'api.crt')), path: `/v1/rentals/${id}`, timeout: 5000, headers: token ? { authorization: `Bearer ${token}` } : {} }, (r) => { r.resume(); resolve(r.statusCode!); })
+        .on('timeout', function (this: any) { this.destroy(new Error('no answer')); }).on('error', reject).end();
+    });
+    expect(await ask()).toBe(401);
+    expect(await ask(auth)).toBe(200);
+    // For the VM this laptop is the one machine that may call the API. Name another address, and the same call must get nothing.
+    const allow = (cidr: string) => kubectl('patch', 'networkpolicy', 'hosting-backend', '-n', SYS, '--type=json', '-p', JSON.stringify([{ op: 'replace', path: '/spec/ingress/2/from/0/ipBlock/cidr', value: cidr }]));
+    expect(await kubectl('get', 'networkpolicy', 'hosting-backend', '-n', SYS, '-o', 'jsonpath={.spec.ingress[2].from[0].ipBlock.cidr}')).toBe('10.0.2.2/32');
+    await allow('192.0.2.10/32');
+    try {
+      await sleep(5000);
+      await expect(ask(auth)).rejects.toThrow();
+    } finally {
+      await allow('10.0.2.2/32');
+    }
+    await until('the way back', 30, () => ask(auth).then((s) => s === 200, () => false));
+  });
+
+  it.each(NO_DOCKERFILE)('builds and serves a $stack project without a Dockerfile', async ({ stack, url, ref, text }) => {
+    const other = randomUUID();
+    const name = `e2e-${stack}-${other.slice(0, 5)}`;
+    const r = await call('PUT', `rentals/${other}`, { owner_sub: randomUUID(), plan: { cpu_millicores: 500, memory_mib: 256, storage_gib: 0, max_processes: 128, egress_mbps: 10 }, spec: { app: name, git_url: url, git_ref: ref } });
+    expect(r.status, r.text).toBe(202);
+    try {
+      const { build, log } = await built(other);
+      expect(build.stack).toBe(stack);
+      expect(log).toContain('Made by CRISPR hosting');
+      expect(await until('the page', 60, async () => { const v = await visit(name); return v.endsWith('200') && v; })).toContain(text);
+      // Memory of the whole pod as the node counts it, the sandbox included, a minute after the start.
+      await sleep(60_000);
+      const node = await kubectl('get', 'nodes', '-o', 'jsonpath={.items[0].metadata.name}');
+      const { pods } = JSON.parse(await kubectl('get', '--raw', `/api/v1/nodes/${node}/proxy/stats/summary`)) as { pods: any[] };
+      const m = pods.find((p) => p.podRef.namespace === `rental-${other}`)?.memory;
+      console.log(`MEASURED ${stack}: ${Math.round((m?.workingSetBytes ?? 0) / 1048576)} MiB in use`);
+      expect(m?.workingSetBytes).toBeGreaterThan(0);
+    } finally {
+      await call('DELETE', `rentals/${other}`);
+    }
+  }, 1_000_000);
+
+  it('deletes everything', async () => {
+    const volume = await kubectl('get', 'pvc', 'data', '-n', ns, '-o', 'jsonpath={.spec.volumeName}');
+    expect((await call('DELETE', `rentals/${id}`)).json).toEqual({ rental_id: id, state: 'deleted' });
+    expect((await call('GET', `rentals/${id}`)).json.state).toBe('deleted');
+    await until('the namespace to go', 120, async () => !(await kubectl('get', 'namespace', ns, '--ignore-not-found')));
+    expect(await kubectl('exec', '-n', 'hosting-databases', 'deployment/student-postgres', '--', 'psql', '-U', 'postgres', '-Atc', `SELECT count(*) FROM pg_database WHERE datname = 'r_${id.replaceAll('-', '')}'`)).toBe('0');
+    await until('its volume to go', 60, async () => !(await kubectl('get', 'pv', volume, '--ignore-not-found')));
+    expect(await visit()).toMatch(/no site here[\s\S]*404$/);
+  });
+});
