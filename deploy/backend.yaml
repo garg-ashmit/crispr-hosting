@@ -50,6 +50,8 @@ spec:
           ports: [{ name: api, containerPort: 8080 }, { name: upload, containerPort: 8081 }, { name: waker, containerPort: 8082 }, { name: core, containerPort: 8443 }]
           livenessProbe: { httpGet: { path: /healthz, port: api }, periodSeconds: 15 }
           readinessProbe: { httpGet: { path: /readyz, port: api }, periodSeconds: 10, timeoutSeconds: 5 }
+          # The network needs a moment to forget the old pod; until then it still gets requests and must answer them.
+          lifecycle: { preStop: { sleep: { seconds: 5 } } }
           resources: *small
           securityContext: *locked
           volumeMounts: [{ name: tls, mountPath: /tls, readOnly: true }]

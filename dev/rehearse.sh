@@ -25,6 +25,22 @@ for _ in $(seq 60); do dev/vm-ssh.sh true 2>/dev/null && break; sleep 3; done
 phase after
 dev/vm-ssh.sh "sudo $D/backup.sh && sudo $D/check.sh"
 
+say "one version replaces another: the API answers all the time"
+dev/vm-ssh.sh 'sudo bash -s' <<'VM'
+set -euo pipefail
+k() { k3s kubectl -n hosting-system "$@"; }
+pods() { k get pods -l app.kubernetes.io/name=hosting-backend -o name; }
+OLD=$(pods); k rollout restart deployment/hosting-backend >/dev/null
+ASKED=0 FAILED=0 GONE=""
+# Until the old pod is gone, and 5 seconds more. Every request is a new connection.
+for ((END = SECONDS + 180; SECONDS < END; )); do
+  for _ in $(seq 20); do ASKED=$((ASKED + 1)); curl -fsSk -m 5 -o /dev/null https://10.0.2.15:30443/readyz || FAILED=$((FAILED + 1)); sleep 0.05; done
+  if [ -z "$GONE" ]; then pods | grep -qxF "$OLD" || GONE=$SECONDS; elif ((SECONDS > GONE + 5)); then break; fi
+done
+echo "$ASKED requests, $FAILED without an answer"
+[ -n "$GONE" ] && [ "$FAILED" = 0 ]
+VM
+
 say "a release that does not start: the running version stays"
 NOW=$(dev/vm-ssh.sh "sudo k3s kubectl get deploy -n hosting-system hosting-backend -o jsonpath='{.spec.template.spec.containers[0].image}'"); TAG=${NOW##*:}
 dev/vm-ssh.sh "printf 'FROM $NOW\nCMD [\"node\", \"-e\", \"process.exit(1)\"]\n' | sudo podman build -q -t ${NOW%:*}:broken - >/dev/null; sudo $D/release.sh broken $TAG && exit 1; curl -fsS -k https://10.0.2.15:30443/readyz"
