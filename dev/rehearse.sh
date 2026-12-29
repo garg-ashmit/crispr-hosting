@@ -22,6 +22,11 @@ echo "rights for future tables: $(dev/vm-ssh.sh "sudo k3s kubectl exec -n hostin
 say "reboot"
 dev/vm-ssh.sh 'sudo systemctl reboot' || true; sleep 15
 for _ in $(seq 60); do dev/vm-ssh.sh true 2>/dev/null && break; sleep 3; done
+# ssh answers before Kubernetes does. Wait until it accepts a change (tried, not made), at most 3 minutes.
+dev/vm-ssh.sh 'for i in $(seq 60); do
+  printf "apiVersion: v1\nkind: Namespace\nmetadata: { name: started }\n" | sudo k3s kubectl apply --dry-run=server -f - >/dev/null 2>&1 && { echo "Kubernetes accepts work after try $i"; exit 0; }
+  sleep 3
+done; echo "Kubernetes does not start"; exit 1'
 phase after
 dev/vm-ssh.sh "sudo $D/backup.sh && sudo $D/check.sh"
 
