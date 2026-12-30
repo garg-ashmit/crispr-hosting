@@ -90,11 +90,11 @@ export async function registerRentalApi(app: FastifyInstance, d: ApiDeps): Promi
     return reply.sent ? out : reply.status(202).send(out);
   });
 
-  // An unknown or already deleted rental is a success too. ?copies=delete: "delete permanently", the last copies go as well.
-  app.delete<P & { Querystring: { copies?: string } }>('/v1/rentals/:id', (req, reply) => run('delete', req, reply, async () => {
-    const { copies } = req.query;
-    if (copies !== undefined && copies !== 'delete' && copies !== 'keep') throw new InvalidInput('copies must be "keep" or "delete"');
-    return d.rentals.delete(req.params.id, copies === 'delete');
+  // An unknown or already deleted rental is a success too. ?permanent=true: "delete permanently", the last copies go as well.
+  app.delete<P & { Querystring: { permanent?: string } }>('/v1/rentals/:id', (req, reply) => run('delete', req, reply, async () => {
+    const { permanent } = req.query;
+    if (permanent !== undefined && permanent !== 'true' && permanent !== 'false') throw new InvalidInput('permanent must be "true" or "false"');
+    return d.rentals.delete(req.params.id, permanent === 'true');
   }));
 
   app.get('/v1/capabilities', async () => ({ public_exposure: !!d.publicExposure, reason: d.publicExposure ? null : EXPOSURE_LOCKED }));

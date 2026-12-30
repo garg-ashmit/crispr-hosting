@@ -92,7 +92,7 @@ Every call needs a bearer token of the platform's OpenID Connect provider: audie
 | --- | --- |
 | `PUT /v1/rentals/{id}` | create or update: `owner_sub`, `plan`, `spec` = `{app, git_url, git_ref?, root_dir?, port?, env?, exposure?}` (or `image` instead of `git_url`). `exposure`: `campus` (default) or `public`, which is locked: 409 `exposure_locked` |
 | `GET /v1/capabilities` | `{public_exposure, reason}`: whether `public` is accepted |
-| `GET /v1/rentals/{id}`, `DELETE` | state and address; remove everything. A finished last copy stays its 7 days; `DELETE ...?copies=delete` removes it too |
+| `GET /v1/rentals/{id}`, `DELETE` | state and address; remove everything. A finished last copy stays its 7 days; `DELETE ...?permanent=true` removes it too |
 | `POST .../suspend`, `.../resume`, `.../restart` | |
 | `PATCH .../env` | `{set: {NAME: "value"}, unset: ["NAME"]}` |
 | `GET .../logs?since=&tail=` | app output as text |

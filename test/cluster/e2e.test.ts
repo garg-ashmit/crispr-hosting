@@ -234,7 +234,7 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     expect(await visit()).toMatch(/no site here[\s\S]*404$/);
     // The last copy stays for the student, until "delete permanently".
     expect((await copies()).length).toBe(1);
-    expect((await call('DELETE', `rentals/${id}?copies=delete`)).json.state).toBe('deleted');
+    expect((await call('DELETE', `rentals/${id}?permanent=true`)).json.state).toBe('deleted');
     expect(await copies()).toEqual([]);
   });
 });

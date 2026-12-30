@@ -85,6 +85,19 @@ it('readiness notices a wrong address of the sign-in keys, and does not depend o
   s.close();
 });
 
+it('"delete permanently" is ?permanent=true and nothing else', async () => {
+  const seen: boolean[] = [];
+  const real = Rentals.prototype.delete;
+  Rentals.prototype.delete = async (rental_id, permanent = false) => { seen.push(permanent); return { rental_id, state: 'deleted' }; };
+  try {
+    const del = async (q: string) => (await app.inject({ method: 'DELETE', url: `/v1/rentals/${randomUUID()}${q}`, headers: auth })).statusCode;
+    expect([await del(''), await del('?permanent=true'), await del('?permanent=false'), await del('?permanent=1')]).toEqual([200, 200, 200, 400]);
+    expect(seen).toEqual([false, true, false]);
+  } finally {
+    Rentals.prototype.delete = real;
+  }
+});
+
 describe('visible on the internet', () => {
   it('is locked: the core can ask, and gets 409; campus is the default', async () => {
     expect((await app.inject({ url: '/v1/capabilities' })).statusCode).toBe(401);

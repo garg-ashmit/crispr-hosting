@@ -331,13 +331,13 @@ export class Rentals {
 
   /**
    * Removes the namespace (volume included), database, images and name claims, also those left by a PUT that failed half way.
-   * A finished last copy stays its 7 days, unless `copies` is set ("delete permanently").
+   * A finished last copy stays its 7 days, unless `permanent` is set ("delete permanently").
    */
-  delete(rentalId: string, copies = false): Promise<{ rental_id: string; state: 'deleted' }> {
+  delete(rentalId: string, permanent = false): Promise<{ rental_id: string; state: 'deleted' }> {
     return this.store.withRental(rentalId, async () => {
       const deleted = { rental_id: rentalId, state: 'deleted' as const };
       const removeCopies = async () => {
-        if (!copies) return;
+        if (!permanent) return;
         if (this.parts.exports) await this.parts.exports.removeAll(rentalId);
         else if (await this.store.hasCopies(rentalId)) throw new Conflict('exports_unavailable', 'The copies cannot be removed: the storage for exports is switched off');
       };
