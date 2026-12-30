@@ -235,8 +235,8 @@ describe('exports', () => {
     expect((await rentals.startExport(id)).id).toBe(x.id);
     const job = kube.find('Job', `rental-${id}`, `export-${x.id}`) as any;
     const token = job.spec.template.spec.containers[0].env[0].value as string;
-    const upload = buildUploadApp('silent', (i, t, b) => exports_.receive(i, t, b, async () => 100));
-    const send = (t: string, payload: string) => upload.inject({ method: 'PUT', url: `/exports/${x.id}`, headers: { authorization: `Bearer ${t}`, 'content-type': 'application/gzip' }, payload });
+    const upload = buildUploadApp('silent', (i, t, b) => exports_.receive(i, t, b, 100));
+    const send = (t: string, payload: string) => upload.inject({ method: 'PUT', url: `/exports/${x.id}`, headers: { authorization: `Bearer ${t}`, 'content-type': 'application/zstd' }, payload });
     expect((await send('0'.repeat(64), 'data')).statusCode).toBe(401);
     expect((await send(token, 'archive')).statusCode).toBe(204);
     expect((await send(token, 'again')).statusCode).toBe(401);
@@ -246,7 +246,7 @@ describe('exports', () => {
     await controller.tick();
     expect(await rentals.getExport(id, x.id)).toMatchObject({ state: 'ready', bytes: '7' });
     expect(objects.data.get(x.object_key)).toBe('archive');
-    expect(x.object_key).toMatch(new RegExp(`^test/hosting/${id}/[0-9a-f-]{36}\\.tar\\.gz$`));
+    expect(x.object_key).toMatch(new RegExp(`^test/hosting/${id}/[0-9a-f-]{36}\\.tar\\.zst$`));
     await controller.tick();
     expect(objects.data.size).toBe(1);
     await store.pool.query("UPDATE exports SET updated_at = now() - interval '8 days'");
@@ -260,7 +260,7 @@ describe('exports', () => {
       await rentals.put(id, randomUUID(), plan(), { app: `exp-${id.slice(0, 6)}`, image: 'x/y:1' }, undefined);
       const x = await rentals.startExport(id);
       const job = kube.find('Job', `rental-${id}`, `export-${x.id}`) as any;
-      await expect(exports_.receive(x.id, job.spec.template.spec.containers[0].env[0].value, body, async () => 100)).rejects.toThrow();
+      await expect(exports_.receive(x.id, job.spec.template.spec.containers[0].env[0].value, body, 100)).rejects.toThrow();
       job.status = { conditions: [{ type: 'Failed', status: 'True' }] };
       await controller.tick();
       expect((await rentals.getExport(id, x.id)).state).toBe('failed');
@@ -279,9 +279,61 @@ describe('exports', () => {
     await expect(rentals.getExport(id, x.id)).rejects.toThrow();
   });
 
+  it('a copy that is too large fails with a text the student understands', async () => {
+    const id = randomUUID();
+    await rentals.put(id, randomUUID(), plan(), { app: 'huge', image: 'x/y:1' }, undefined);
+    const x = await rentals.startExport(id);
+    (kube.find('Job', `rental-${id}`, `export-${x.id}`) as any).status = { conditions: [{ type: 'Failed', status: 'True' }] };
+    await kube.create({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'e', namespace: `rental-${id}`, labels: { 'batch.kubernetes.io/job-name': `export-${x.id}` } }, status: { initContainerStatuses: [{ name: 'pack', state: { terminated: { exitCode: 3 } } }] } });
+    await controller.tick();
+    expect(await rentals.getExport(id, x.id)).toMatchObject({ state: 'failed', message: expect.stringMatching(/larger than 2 GB/) });
+  });
+
+  it('warns long before that, once, without flipping at the limit', async () => {
+    const id = randomUUID();
+    await rentals.put(id, randomUUID(), plan({ storage_gib: 5 }), { app: 'filling', image: 'x/y:1' }, undefined);
+    (kube.find('Deployment', `rental-${id}`, 'app') as any).status = { availableReplicas: 1 };
+    const seen = [];
+    for (const [i, gib] of [1.45, 1.6, 1.45, 1.3].entries()) {
+      readings = [{ rentalId: id, ownerSub: randomUUID(), runningSince: undefined, storageBytes: 1, usedBytes: gib * 1024 ** 3, pods: [] }];
+      await controller.tick(1e12 + i * 4e5);
+      seen.push(/2 GB/.test((await rentals.get(id)).message));
+    }
+    expect(seen).toEqual([false, true, true, false]);
+  });
+
+  it('a deleted app keeps its last copy; "delete permanently" leaves nothing, also later and while a copy arrives', async () => {
+    const make = async (app: string) => {
+      const id = randomUUID();
+      await rentals.put(id, randomUUID(), plan(), { app, image: 'x/y:1' }, undefined);
+      const x = await rentals.startExport(id);
+      const job = kube.find('Job', `rental-${id}`, `export-${x.id}`) as any;
+      return { id, x, job, token: job.spec.template.spec.containers[0].env[0].value as string };
+    };
+    const a = await make('kept-copy');
+    await exports_.receive(a.x.id, a.token, Readable.from(['zst']));
+    a.job.status = { conditions: [{ type: 'Complete', status: 'True' }] };
+    await controller.tick();
+    await rentals.delete(a.id);
+    expect(objects.data.size).toBe(1);
+    expect((await rentals.getExport(a.id, a.x.id)).state).toBe('ready');
+    await rentals.delete(a.id, true);
+    expect(objects.data.size).toBe(0);
+    await expect(rentals.getExport(a.id, a.x.id)).rejects.toThrow();
+
+    const b = await make('gone-copy');
+    const slow = new Readable({ read() { /* pushed below */ } });
+    const arriving = exports_.receive(b.x.id, b.token, slow);
+    slow.push('half');
+    await rentals.delete(b.id, true);
+    slow.push(null);
+    await arriving;
+    expect(objects.data.size).toBe(0);
+  });
+
   it('mounts the data read-only', () => {
     const c = (exportJob(settings, cfg.exports!, record({ has_database: true }), randomUUID(), 't').spec as any).template.spec;
-    expect(c.containers[0].volumeMounts.every((m: any) => m.readOnly)).toBe(true);
+    for (const x of [...c.initContainers, ...c.containers]) for (const m of x.volumeMounts ?? []) expect([x.name, m.name, !!m.readOnly]).toEqual([x.name, m.name, !((x.name === 'dump' && m.name === 'dump') || (x.name === 'pack' && ['out', 'about'].includes(m.name)))]);
     expect(c.runtimeClassName).toBe('gvisor');
   });
 });
@@ -428,10 +480,10 @@ describe('sleeping apps', () => {
     expect(await rentals.get(quiet)).toMatchObject({ state: 'running', message: expect.stringMatching(/asleep/) });
 
     up(quiet, 0);
-    expect(await rentals.wake('quiet')).toBe('starting');
+    expect(await rentals.wake('quiet')).toBe('waking');
     expect([replicas(quiet), route(quiet)]).toEqual([1, false]); // no route yet: visitors keep seeing the waiting page
     expect(await rentals.get(quiet)).toMatchObject({ state: 'running', message: 'The app is waking up.' });
-    expect(await rentals.wake('quiet')).toBe('starting');
+    expect(await rentals.wake('quiet')).toBe('waking');
     expect(route(quiet)).toBe(false);
     up(quiet);
     await controller.tick(1e12 + 32 * M);
@@ -449,6 +501,38 @@ describe('sleeping apps', () => {
     await controller.tick();
     expect(await rentals.get(id)).toMatchObject({ state: 'failed' });
     expect(route(id)).toBe(true);
+    expect(await rentals.wake('crash-wake')).toBe('broken'); // the ingress controller finds no pod behind the route
+  });
+
+  it('a new version takes the route away before the old pod goes, and gets it back when it is ready', async () => {
+    const id = await start('swap-site');
+    await controller.tick();
+    expect(route(id)).toBe(true);
+    const order: string[] = [];
+    const [del, app] = [kube.delete.bind(kube), kube.apply.bind(kube)];
+    kube.delete = async (p: string) => { if (p.includes('/ingresses/')) order.push('route off'); return del(p); };
+    kube.apply = async (o: any) => { if (o.kind === 'Deployment') order.push('new pod'); return app(o); };
+    await rentals.restart(id);
+    expect(order).toEqual(['route off', 'new pod']);
+    up(id, 0);
+    await controller.tick();
+    expect([route(id), await rentals.wake('swap-site')]).toEqual([false, 'starting']);
+    up(id);
+    await rentals.wake('swap-site'); // a visitor does not have to wait for the next pass
+    expect(route(id)).toBe(true);
+    await controller.tick();
+    expect(route(id)).toBe(true);
+  });
+
+  it('tells a visitor why a new site is not there yet', async () => {
+    const id = randomUUID();
+    await rentals.put(id, randomUUID(), plan(), { app: 'brand-new', git_url: GIT }, undefined);
+    expect(await rentals.wake('brand-new')).toBe('building');
+    await store.finishBuild((await store.latestBuild(id))!.id, { state: 'failed', message: 'secret detail', log: '' });
+    expect(await rentals.wake('brand-new')).toBe('build_failed');
+    const up2 = randomUUID();
+    await rentals.put(up2, randomUUID(), plan(), { app: 'first-start', image: 'x/y:1' }, undefined);
+    expect(await rentals.wake('first-start')).toBe('starting');
   });
 
   it('never sleeps when the visits cannot be read, when it is not working, or when it is stopped', async () => {
@@ -483,7 +567,7 @@ describe('sleeping apps', () => {
 
   it('the page for visitors: waiting, unknown and hostile host names', async () => {
     const asked: string[] = [];
-    const server = buildWaker('apps.example.test', async (app) => { asked.push(app); return app === 'sleepy' ? 'starting' : 'unknown'; }, () => undefined).listen(0, '127.0.0.1');
+    const server = buildWaker('apps.example.test', async (app) => { asked.push(app); if (app === 'error') throw new Error('x'); return app === 'sleepy' ? 'waking' : app === 'bad-build' ? 'build_failed' : 'unknown'; }, () => undefined).listen(0, '127.0.0.1');
     await new Promise((r) => server.once('listening', r));
     const { port } = server.address() as { port: number };
     const get = (host: string, accept = 'text/html') => new Promise<{ status: number; body: string; headers: any }>((resolve, reject) => {
@@ -491,14 +575,18 @@ describe('sleeping apps', () => {
     });
     try {
       const w = await get('Sleepy.apps.example.test:443');
-      expect(w).toMatchObject({ status: 503, body: expect.stringMatching(/http-equiv="refresh".*waking up/), headers: { 'retry-after': '3', 'cache-control': 'no-store' } });
+      expect(w).toMatchObject({ status: 503, body: expect.stringMatching(/http-equiv="refresh".*waking up/), headers: { 'retry-after': '2', 'cache-control': 'no-store' } });
       expect((await get('sleepy.apps.example.test', '*/*')).body).toMatch(/^This site is waking up/);
+      expect(w.body).toContain('#1FAE98');
+      expect(w.body).not.toMatch(/src=|href=|url\(|https?:/); // nothing from outside
+      expect(await get('bad-build.apps.example.test')).toMatchObject({ status: 503, body: expect.stringMatching(/refresh.*The last build failed.*The owner/s), headers: { 'retry-after': '30' } });
+      expect(await get('error.apps.example.test')).toMatchObject({ status: 503, body: expect.stringMatching(/refresh/), headers: { 'cache-control': 'no-store' } });
       for (const h of ['none.apps.example.test', 'apps.example.test', 'evil.com', '<script>.apps.example.test', 'a.b.apps.example.test']) {
         const r = await get(h);
         expect(r.status).toBe(404);
         expect(r.body).not.toContain('script');
       }
-      expect(asked).toEqual(['sleepy', 'none']);
+      expect(asked).toEqual(['sleepy', 'bad-build', 'error', 'none']);
     } finally {
       server.close();
     }

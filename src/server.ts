@@ -4,11 +4,11 @@ import { createRemoteJWKSet } from 'jose';
 import { Counter } from 'prom-client';
 import { traefikVisits } from './activity.js';
 import { registerRentalApi } from './api.js';
-import { buildApp, buildUploadApp } from './app.js';
+import { buildApp, buildUploadApp, keysReadable } from './app.js';
 import { Builds } from './builds.js';
 import { loadConfig } from './config.js';
 import { Controller } from './controller.js';
-import { Exports, S3Store, exportLimit } from './exports.js';
+import { Exports, S3Store } from './exports.js';
 import { HttpKube } from './kube/client.js';
 import { AmqpPublisher, relayOnce } from './outbox.js';
 import { Registry } from './registry.js';
@@ -45,22 +45,21 @@ const rentals = new Rentals(kube, cfg.template, store, {
       app.log.error({ err, rental_id: r.rental_id }, 'last usage sample failed');
     }
   },
-}, undefined, { buildsPerDay: cfg.buildsPerDay, maxApps: cfg.maxApps });
+}, undefined, { buildsPerDay: cfg.buildsPerDay, maxApps: cfg.maxApps, publicExposure: cfg.publicExposure });
 
 const keys = createRemoteJWKSet(new URL(cfg.jwksUri));
 const app = buildApp({
   logLevel: cfg.logLevel,
-  checks: { kubernetes: () => kube.ping(), database: () => store.ping() },
+  checks: { kubernetes: () => kube.ping(), database: () => store.ping(), ...(cfg.checkKeys ? { sign_in_keys: keysReadable(cfg.jwksUri) } : {}) },
   outbox: store.pool,
   api: (a) => registerRentalApi(a, {
-    rentals, store, keys, issuer: cfg.issuer, audience: cfg.audience, allowedClients: cfg.allowedClients, exportsBucket: cfg.exports?.bucket, maxProcesses: cfg.maxProcesses,
+    rentals, store, keys, issuer: cfg.issuer, audience: cfg.audience, allowedClients: cfg.allowedClients, exportsBucket: cfg.exports?.bucket, publicExposure: cfg.publicExposure, maxProcesses: cfg.maxProcesses,
   }),
 });
 if (!cfg.template.runtimeClass) app.log.warn('RUNTIME_CLASS is empty: student pods share the host kernel (local dev only)');
 for (const [name, on] of Object.entries({ builds, exports, studentDb, events: cfg.amqpUrl })) if (!on) app.log.warn(`${name}: not configured, switched off`);
 
-const upload = exports && buildUploadApp(cfg.logLevel, (id, token, body) =>
-  exports.receive(id, token, body, async (rentalId) => exportLimit(await rentals.record(rentalId))));
+const upload = exports && buildUploadApp(cfg.logLevel, (id, token, body) => exports.receive(id, token, body));
 
 const controller = new Controller({
   store, rentals, builds, exports, studentDb, readUsage: usage, idleSleep: { minutes: cfg.idleSleepMinutes, visits: traefikVisits(kube, cfg.template) }, usage: cfg.usage, outboxRetentionDays: cfg.outboxRetentionDays, log: app.log, metrics: app.metricsRegistry,

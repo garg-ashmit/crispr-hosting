@@ -43,8 +43,12 @@ export interface RentalRecord {
   rollout?: string;
   /** Put to sleep because nobody visited it. waking: started again by a visit, not ready yet. Absent: awake. */
   idle?: 'asleep' | 'waking';
+  /** A new pod is taking over. The waker answers until it is ready. */
+  swapping?: boolean;
   /** The app's database and its Secret exist. */
   has_database?: boolean;
+  /** The volume holds more than 1.5 GB: the student is warned that a last copy may not fit. */
+  large_data?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -54,7 +58,7 @@ export const imageOf = (r: RentalRecord): string | undefined => r.spec.image ?? 
 /** The app should have a pod. */
 export const shouldRun = (r: RentalRecord): boolean => r.desired === 'running' && !!imageOf(r) && r.idle !== 'asleep';
 /** The app has its own route. Without one the backend's waker answers for it (waker.ts), until a woken app is ready. */
-export const hasRoute = (r: RentalRecord): boolean => shouldRun(r) && !r.idle;
+export const hasRoute = (r: RentalRecord): boolean => shouldRun(r) && !r.idle && !r.swapping;
 export const appHost = (t: TemplateSettings, app: string): string => `${app}.${t.appsDomain}`;
 
 function baseLabels(r: RentalRecord): Record<string, string> {
@@ -91,8 +95,8 @@ export function namespaceObject(t: TemplateSettings, r: RentalRecord): KubeObjec
  */
 export const EXPORT_CPU = 250;
 export const exportMemory = (p: Plan): number => Math.min(128, p.memory_mib);
-/** The export holds a database dump on disk while it uploads. */
-export const exportDisk = (p: Plan): number => 1 + Math.ceil((p.extra?.database_mib ?? 0) / 1024);
+/** An export holds the database dump and the packed copy (at most 2 GiB) on disk. */
+export const exportDisk = (p: Plan): number => 3 + Math.ceil((p.extra?.database_mib ?? 0) / 1024);
 
 const cpuRequest = (p: Plan): number => Math.max(10, Math.round(p.cpu_millicores / 4));
 
@@ -307,6 +311,8 @@ export function deployment(t: TemplateSettings, r: RentalRecord): KubeObject {
             },
             securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, privileged: false, capabilities: { drop: ['ALL'] } },
             readinessProbe: { tcpSocket: { port }, periodSeconds: 10, failureThreshold: 3 },
+            // The route is taken away just before (Rentals.reconcile), and Traefik needs up to 2 seconds to see it. Until then the old pod still answers.
+            lifecycle: { preStop: { sleep: { seconds: 4 } } },
             volumeMounts: mounts,
           }],
           volumes,

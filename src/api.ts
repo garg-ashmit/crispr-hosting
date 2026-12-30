@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { type JWTVerifyGetKey, jwtVerify } from 'jose';
 import { Counter } from 'prom-client';
 import { InvalidInput, UUID, parseEnvPatch, parsePutBody } from './model.js';
-import { Conflict, NotFound, TooMany, type Rentals } from './rentals.js';
+import { Conflict, EXPOSURE_LOCKED, NotFound, TooMany, type Rentals } from './rentals.js';
 import type { Build, Export, Store } from './store.js';
 
 export const SCOPE = 'rental:backend';
@@ -11,6 +11,7 @@ export interface ApiDeps {
   rentals: Rentals;
   store: Store;
   exportsBucket?: string | undefined;
+  publicExposure?: boolean;
   maxProcesses: number;
   keys: JWTVerifyGetKey;
   issuer: string;
@@ -89,8 +90,14 @@ export async function registerRentalApi(app: FastifyInstance, d: ApiDeps): Promi
     return reply.sent ? out : reply.status(202).send(out);
   });
 
-  // An unknown or already deleted rental is a success too.
-  app.delete<P>('/v1/rentals/:id', (req, reply) => run('delete', req, reply, () => d.rentals.delete(req.params.id)));
+  // An unknown or already deleted rental is a success too. ?copies=delete: "delete permanently", the last copies go as well.
+  app.delete<P & { Querystring: { copies?: string } }>('/v1/rentals/:id', (req, reply) => run('delete', req, reply, async () => {
+    const { copies } = req.query;
+    if (copies !== undefined && copies !== 'delete' && copies !== 'keep') throw new InvalidInput('copies must be "keep" or "delete"');
+    return d.rentals.delete(req.params.id, copies === 'delete');
+  }));
+
+  app.get('/v1/capabilities', async () => ({ public_exposure: !!d.publicExposure, reason: d.publicExposure ? null : EXPOSURE_LOCKED }));
 
   app.post<P>('/v1/rentals/:id/restart', async (req, reply) => {
     const out = await run('restart', req, reply, () => d.rentals.restart(req.params.id));

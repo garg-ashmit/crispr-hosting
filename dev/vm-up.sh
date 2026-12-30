@@ -40,7 +40,11 @@ echo vm > "$OUT/target"
 if ! dev/vm-ssh.sh 'systemctl is-active -q k3s'; then
   COMMIT=$(git rev-parse HEAD)
   git archive "$COMMIT" | dev/vm-ssh.sh 'sudo mkdir -p /srv/apps/hosting && sudo tar -x --no-same-owner --no-same-permissions -C /srv/apps/hosting'
-  dev/runbook.sh 'START FROM NOTHING' "$COMMIT" /dev/vdb student-sites.test
+  # Stands in for the sign-in: a key nobody has. It survives the reboot of the rehearsal.
+  dev/vm-ssh.sh 'sudo mkdir -p /srv/test-keys && echo "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"none\"}]}" | sudo tee /srv/test-keys/jwks >/dev/null
+    printf "[Service]\nExecStart=/usr/bin/python3 -m http.server 18080 --directory /srv/test-keys\nDynamicUser=yes\nRestart=always\n[Install]\nWantedBy=multi-user.target\n" | sudo tee /etc/systemd/system/test-keys.service >/dev/null
+    sudo systemctl enable -q --now test-keys'
+  dev/runbook.sh 'START FROM NOTHING' "$COMMIT" /dev/vdb student-sites.test http://10.0.2.15:18080/jwks
   # Only now what is different here: the caller (rental-service) is this laptop, seen as 10.0.2.2, and builds are open.
   dev/vm-ssh.sh "sudo sed -i -e 's#^CORE_CIDR=.*#CORE_CIDR=10.0.2.2/32#' -e 's/^BUILDS_ENABLED=.*/BUILDS_ENABLED=1/' /etc/crisper/hosting/settings.env && sudo /srv/apps/hosting/deploy/release.sh $COMMIT none"
 fi

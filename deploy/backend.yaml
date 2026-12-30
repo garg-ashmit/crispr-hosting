@@ -75,7 +75,7 @@ spec:
   selector: { app.kubernetes.io/name: hosting-backend }
   ports: [{ name: core, port: 8443, targetPort: 8443, nodePort: 30443 }]
 ---
-# Every student address without a route of its own: asleep, being built, stopped, unknown (src/waker.ts). Priority 1: a site's own route wins.
+# Every student address that cannot answer itself: asleep, being built, starting, stopped, broken, unknown (src/waker.ts). Priority 1: a site's own route wins.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

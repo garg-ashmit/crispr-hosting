@@ -3,3 +3,14 @@ apiVersion: traefik.io/v1alpha1
 kind: TLSStore
 metadata: { name: default, namespace: kube-system }
 spec: { defaultCertificate: { secretName: student-sites } }
+---
+# A site without a running pod (first start, a new version taking over, a crash) gets no route, so its visitors reach the waker with its readable page
+# instead of Traefik's bare "no available server". k3s installs Traefik again with this.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata: { name: traefik, namespace: kube-system }
+spec:
+  valuesContent: |
+    providers:
+      kubernetesIngress:
+        allowEmptyServices: false

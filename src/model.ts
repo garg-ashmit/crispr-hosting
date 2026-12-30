@@ -33,6 +33,8 @@ export interface Spec {
   image?: string;
   /** Port the app listens on. PORT is set to it. */
   port?: number;
+  /** Who may see the site. Absent: campus. */
+  exposure?: 'public';
 }
 
 /** Environment variables of the app. Kept in a Secret, never in annotations or logs. */
@@ -126,6 +128,7 @@ export function parseSpec(v: unknown): { spec: Spec; env: AppEnv | undefined } {
   if (s.root_dir !== undefined && (typeof s.root_dir !== 'string' || s.root_dir.length > 200 || !ROOT_DIR.test(s.root_dir))) throw new InvalidInput('spec.root_dir must be a folder inside the repository, for example "frontend"');
   if (s.image !== undefined && (typeof s.image !== 'string' || !IMAGE.test(s.image))) throw new InvalidInput('spec.image is not a valid image reference');
   if (s.git_url === undefined && s.image === undefined) throw new InvalidInput('spec needs git_url or image');
+  if (s.exposure !== undefined && s.exposure !== 'campus' && s.exposure !== 'public') throw new InvalidInput('spec.exposure must be "campus" or "public"');
   const port = s.port === undefined ? 8080 : int(s.port, 'spec.port', 1024, 65_535);
 
   const env = s.env === undefined ? undefined : parseEnv(s.env, 'spec.env');
@@ -134,6 +137,7 @@ export function parseSpec(v: unknown): { spec: Spec; env: AppEnv | undefined } {
   if (s.git_ref !== undefined) spec.git_ref = s.git_ref as string;
   if (s.root_dir !== undefined) spec.root_dir = s.root_dir as string;
   if (s.image !== undefined) spec.image = s.image as string;
+  if (s.exposure === 'public') spec.exposure = 'public';
   return { spec, env };
 }
 

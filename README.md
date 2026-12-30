@@ -69,11 +69,11 @@ App names are claimed atomically (a ConfigMap per name in `hosting-system`), so 
 | Network gate | `networkGate` in `src/template.ts` | First step of every app, build and export pod: waits until the network policy is active, because k3s applies it a moment after the pod starts |
 | Registry | `src/registry.ts`, `deploy/registry.yaml` | Zot. The builder pushes, nodes pull, the backend deletes. The last 3 images per app are kept |
 | Student databases | `src/student-db.ts`, `deploy/student-db.yaml` | One database and role per rental. Over its size: read-only; over twice its size: blocked |
-| Exports | `src/exports.ts` | `/data` and a database dump as `.tar.gz`, streamed through the backend to the `exports` bucket with a one-time token; deleted after 7 days |
+| Last copy | `src/exports.ts` | `/data`, a database dump and a note with the git address and commit as `.tar.zst`, at most 2 GB, without `node_modules` and the like. Sent through the backend to the `exports` bucket with a one-time token; deleted after 7 days |
 | Usage | `src/usage.ts`, `src/store.ts` | Kubelet counters every 5 minutes, kept 90 days |
 | Volumes | `deploy/storage.yaml` | A folder with an XFS project quota on the second disk, so no app can use more than its plan |
 | Sleep | `src/activity.ts`, `Rentals.sleep` | Reads the ingress controller's request counters. An app without a visit for `IDLE_SLEEP_MINUTES` gets no pod and no route. 30 minutes in `deploy/settings.env.example` |
-| Waker | `src/waker.ts` | Answers for every student address without a route (asleep, being built, stopped, unknown). A visit starts a sleeping app |
+| Waker | `src/waker.ts` | Answers for every student address that cannot answer itself (asleep, being built, starting, stopped, broken, unknown) with a page that reloads by itself. A visit starts a sleeping app |
 | Controller | `src/controller.ts` | Every 5 seconds: builds, exports, state events, run time limits, sleep, repair, abuse detection (reports only), clean-up |
 | Events | `src/outbox.ts` | `rental.state_changed` through an outbox to RabbitMQ. It only checks that the exchange exists and creates nothing on the broker |
 
@@ -90,8 +90,9 @@ Every call needs a bearer token of the platform's OpenID Connect provider: audie
 
 | | |
 | --- | --- |
-| `PUT /v1/rentals/{id}` | create or update: `owner_sub`, `plan`, `spec` = `{app, git_url, git_ref?, root_dir?, port?, env?}` (or `image` instead of `git_url`) |
-| `GET /v1/rentals/{id}`, `DELETE` | state and address; remove everything |
+| `PUT /v1/rentals/{id}` | create or update: `owner_sub`, `plan`, `spec` = `{app, git_url, git_ref?, root_dir?, port?, env?, exposure?}` (or `image` instead of `git_url`). `exposure`: `campus` (default) or `public`, which is locked: 409 `exposure_locked` |
+| `GET /v1/capabilities` | `{public_exposure, reason}`: whether `public` is accepted |
+| `GET /v1/rentals/{id}`, `DELETE` | state and address; remove everything. A finished last copy stays its 7 days; `DELETE ...?copies=delete` removes it too |
 | `POST .../suspend`, `.../resume`, `.../restart` | |
 | `PATCH .../env` | `{set: {NAME: "value"}, unset: ["NAME"]}` |
 | `GET .../logs?since=&tail=` | app output as text |
@@ -140,9 +141,9 @@ A pull request runs the short ones. `cluster` in GitHub Actions runs the long on
 
 ## What is not done
 
-- **The isolation tests are not all green yet.** In the last full run in the virtual machine 34 tests passed and 1 failed: the one that starts processes without end. The test has been changed since, and has not been run again. Until everything passes, do not let strangers use this.
-- The rehearsal has passed only in part: restore on an empty machine and reboot worked. A broken release, going back and new passwords are written but have not run to the end.
-- It has not run for real users yet.
+- The isolation suite and the rehearsal of the bad days are green in the virtual machine. That is not your network: run `deploy/test-isolation.sh` on your own server before you let anybody in.
+- It has run for a first few sites, not yet for many users.
+- A site cannot be opened to the internet from here. `exposure: public` is only a mark, and it is locked by default.
 - In the sandbox, static sites, Flask, Node.js and Go have been built. The other kinds were built only outside it (`test:stacks`).
 - One machine, no cluster. When it is down, all apps are down.
 - Upload of a zip file instead of a Git address is an idea, not code. Private repositories are not supported.
@@ -156,7 +157,8 @@ In that virtual machine (Debian 13, a processor without AVX2, everything in gVis
 | --- | --- |
 | Memory of an idle app, sandbox included | static site 35 MiB, Express 45 MiB, Flask 78 MiB |
 | Waking a sleeping app | 9 to 11 s from the first visit to the page (Go app) |
-| Pause when a new version takes over | 4 s |
+| Pause when a new version takes over | a few seconds, with a page that says so |
+| 600 sites that exist but do not run (in k3d) | k3s uses about 1.1 GiB of memory; one pass of the controller over all of them takes 6 s |
 | Empty installation | about 1.6 GiB of memory with k3s and all our services |
 
 The scheduler counts what a plan allows, not what an app uses. In a VM of 24 GiB, about 20 GiB are left for apps: about 40 awake apps of 512 MiB, or 160 of 128 MiB. A waking app

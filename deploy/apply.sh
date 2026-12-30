@@ -24,6 +24,11 @@ certificate kube-system student-sites sites
 # Traefik installs its own object types a moment after the first start of k3s.
 for _ in $(seq 90); do kubectl get crd tlsstores.traefik.io >/dev/null 2>&1 && break; sleep 2; done
 put traefik.yaml
+# k3s changes Traefik in the background; the release is finished only when that is done.
+own_pages() { [[ "$(kubectl get deployment -n kube-system traefik -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null)" == *kubernetesingress.allowEmptyServices=false* ]]; }
+for _ in $(seq 90); do own_pages && break; sleep 2; done
+own_pages || { echo "Traefik did not take its new settings" >&2; exit 1; }
+kubectl rollout status -n kube-system deployment/traefik --timeout=180s >/dev/null
 grep -E '^[A-Z0-9_]+=' "$DIR/settings.env" | grep -vE '^(IMAGE_REPO|CORE_CIDR)=' | kubectl create configmap hosting-settings -n hosting-system --from-env-file=/dev/stdin --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 for d in hosting-system/hosting-postgres hosting-databases/student-postgres hosting-registry/zot; do kubectl rollout status -n "${d%/*}" "deployment/${d#*/}" --timeout=300s >/dev/null; echo "ready ${d#*/}"; done
 put backend.yaml

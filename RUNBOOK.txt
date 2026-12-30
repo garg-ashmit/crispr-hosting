@@ -13,7 +13,10 @@ No user interface. Only rental-service calls it. How it works inside: README.md.
   rental-<id>         one per student app
   kube-system         Traefik (ports 80 and 443: the student sites), DNS
   Ports of the VM: 30443 API for rental-service (HTTPS, only from CORE_CIDR) | 80, 443 student sites | 22 administration.
-  6443 and 10250 (k3s itself) also listen: the host's firewall must keep them closed.
+  6443 and 10250 (k3s itself) also listen: the host's firewall must keep them closed for other machines.
+  A firewall INSIDE the VM must let our own pods reach them, or the backend sees neither the cluster nor the use of the apps. For nftables, in the input chain:
+       iifname "cni0" tcp dport { 6443, 10250 } accept
+  Student code still cannot reach them: the network policies stop it before (tested by the isolation suite). After "nft flush ruleset":  sudo systemctl restart k3s
 
 START FROM NOTHING
   Needs: the VM with an EMPTY second disk, internet on 443 and 80, and the commit to install. Takes about 10 minutes.
@@ -25,7 +28,9 @@ START FROM NOTHING
        VM$ sudo mkdir -p -m 700 /etc/crisper/hosting
        VM$ sudo cp /srv/apps/hosting/deploy/settings.env.example /etc/crisper/hosting/settings.env
        VM$ sudo sed -i 's/^APPS_DOMAIN=.*/APPS_DOMAIN=<domain>/' /etc/crisper/hosting/settings.env
-     Also change in it: OIDC_ISSUER, OIDC_JWKS_URI, CORE_CIDR, API_HOST, EGRESS_DENY_CIDRS (the public address of this machine), IMAGE_REPO. The examples there fit nobody.
+     <keys> is the address where the sign-in publishes its keys ("jwks_uri" in its /.well-known/openid-configuration), as this machine reaches it.
+       VM$ sudo sed -i 's#^OIDC_JWKS_URI=.*#OIDC_JWKS_URI=<keys>#' /etc/crisper/hosting/settings.env
+     Also change in it: OIDC_ISSUER, CORE_CIDR, API_HOST, EGRESS_DENY_CIDRS (the public address of this machine), IMAGE_REPO. The examples there fit nobody.
   4  The image. Built here. With a package made by the release workflow leave this line out: step 6 fetches it (a private package first needs: sudo podman login ghcr.io).
        VM$ sudo /srv/apps/hosting/deploy/build-image.sh <commit>
   5  Passwords and certificates, made here, never shown.
@@ -38,13 +43,16 @@ START FROM NOTHING
        VM$ sudo /srv/apps/hosting/deploy/check.sh
   Then, with others:
   8  rental-service gets /etc/crisper/hosting/tls/tls.crt (a certificate, no secret) as NODE_EXTRA_CA_CERTS and BACKEND_HOSTING_URL=https://<API_HOST>:30443
-  9  Broker, when its user exists:  sudo /srv/apps/hosting/deploy/set-secret.sh AMQP_URL       Exports: S3_ENDPOINT in the settings, then set-secret.sh for the two keys
+  9  Broker, when its user exists:  sudo /srv/apps/hosting/deploy/set-secret.sh AMQP_URL
+     Last copies: a bucket "exports"; one key that may only WRITE to it, for us; one that may only READ it, for rental-service. S3_ENDPOINT in the settings, set-secret.sh for
+     S3_ACCESS_KEY and S3_SECRET_KEY, release.sh. The VM must reach the store, the students' apps must not (a private address is closed for them anyway).
   10 The real certificate for *.<domain>: put it in place of /etc/crisper/hosting/tls/sites.crt and sites.key, then step 6 again
   11 The isolation suite on this machine:  sudo /srv/apps/hosting/deploy/test-isolation.sh       Without a pass no student gets in and BUILDS_ENABLED stays 0.
 
 === EVERY DAY
   Is all well              sudo /srv/apps/hosting/deploy/check.sh
   A new version            files as in step 1, then release.sh <new commit> <old commit>. If it does not start, the old one keeps running.
+                           "no keys of the sign-in" in the last lines: OIDC_JWKS_URI is wrong, or the sign-in is down.
   Back to the old version  release.sh <old commit> <new commit>. The database needs nothing: migrations only add.
   A changed setting        edit settings.env, then release.sh <running commit> none
   Log of the backend       sudo k3s kubectl logs -n hosting-system deployment/hosting-backend --tail=100
@@ -61,6 +69,7 @@ START FROM NOTHING
   memory of an app         the app is ended and started again; nobody else notices       processes: more are refused
   volume of an app         "no space left" for that app only                             temporary files: the pod is replaced
   its database             over the size: read-only. Over twice the size: no login until something is deleted (an export still works)
+  last copy of an app      at most 2 GB compressed, else it fails and says so; from 1.5 GB on the volume the app's message warns
   memory of the machine    a new or waking app waits: "The server is full right now"      apps: MAX_APPS (50, or 400 when idle sites sleep)
   builds                   2 at a time, the rest wait; 20 a day per app, then 429; 15 minutes, 2 GiB of memory, 8 GiB of disk each
 

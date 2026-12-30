@@ -4,7 +4,7 @@ import { type AppEnv, InvalidInput, type Plan, type RentalState, type Spec, chec
 import type { Build, Export, Store } from './store.js';
 import {
   type DesiredState, type RentalRecord, LABEL, MANAGER, NAME, RECORD_ANNOTATION,
-  appHost, dataVolumeClaim, hasRoute, imageOf, ingress, namespaceName, namespaceObject, namespacedObjects, secret, shouldRun,
+  appHost, dataVolumeClaim, deployment, hasRoute, imageOf, ingress, limitRange, namespaceName, namespaceObject, namespacedObjects, resourceQuota, secret, shouldRun,
 } from './template.js';
 import type { WakeResult } from './waker.js';
 
@@ -38,8 +38,8 @@ interface NamespaceObj extends KubeObject {
   status?: { phase?: string };
 }
 interface DeploymentObj extends KubeObject {
-  spec?: { replicas?: number };
-  status?: { availableReplicas?: number; conditions?: { type: string; status: string; reason?: string }[] };
+  spec?: { replicas?: number; template?: { metadata?: { annotations?: Record<string, string> }; spec?: { containers: { image?: string; ports?: { containerPort: number }[] }[] } } };
+  status?: { observedGeneration?: number; updatedReplicas?: number; availableReplicas?: number; conditions?: { type: string; status: string; reason?: string }[] };
 }
 interface PodObj extends KubeObject {
   status?: { conditions?: { type: string; status: string; reason?: string }[]; containerStatuses?: { state?: { waiting?: { reason?: string }; terminated?: { reason?: string } }; restartCount?: number }[] };
@@ -55,6 +55,8 @@ const FAILURES: Record<string, string> = {
   RunContainerError: 'The app could not be started.',
 };
 
+const LARGE_DATA = 'Its files use more than 1.5 GB. A last copy can hold at most 2 GB after compression, so keep a copy of large files yourself.';
+
 const claimName = (app: string): string => `app-${app}`;
 
 /** Parts that exist only when configured. */
@@ -62,12 +64,19 @@ export interface Parts {
   builds?: { removeJob(id: string): Promise<void>; log(id: string): Promise<string> };
   registry?: { prune(repository: string, keep?: string[]): Promise<void> };
   studentDb?: { provision(rentalId: string): Promise<AppEnv>; drop(rentalId: string): Promise<void>; allowLogin(rentalId: string): Promise<void> };
-  exports?: { start(r: RentalRecord): Promise<Export> };
+  exports?: { start(r: RentalRecord, commit?: string): Promise<Export>; removeAll(rentalId: string): Promise<void> };
   /** Takes a last usage sample before pods disappear. */
   sample?: (r: RentalRecord) => Promise<void>;
 }
 
-export interface Limits { buildsPerDay: number; maxApps: number }
+export interface Limits {
+  buildsPerDay: number;
+  maxApps: number;
+  /** Sites may be marked as visible on the internet. The mark opens nothing: there is no such route in this service. */
+  publicExposure?: boolean;
+}
+
+export const EXPOSURE_LOCKED = 'Sites cannot be opened to the internet yet. They are visible on the campus network.';
 
 const repository = (rentalId: string): string => `rentals/${rentalId}`;
 const KEEP_IMAGES = 3;
@@ -134,7 +143,8 @@ export class Rentals {
     for (const c of claims) if (c.metadata.name !== (keep && claimName(keep))) await this.kube.delete(objectPath({ ...c, apiVersion: 'v1', kind: 'ConfigMap' }));
   }
 
-  private async reconcile(record: RentalRecord, env?: AppEnv): Promise<void> {
+  private async reconcile(r: RentalRecord, env?: AppEnv): Promise<void> {
+    const record: RentalRecord = hasRoute(r) && (await this.replacesPod(r)) ? { ...r, swapping: true } : r;
     await this.kube.apply(namespaceObject(this.t, record));
     const objects = namespacedObjects(this.t, record);
     // Quota, limits, network policy and service account first, so nothing ever runs without them.
@@ -150,8 +160,17 @@ export class Rentals {
       await this.kube.apply(namespaceObject(this.t, record));
     }
     if (env) await this.kube.replace(secret(this.t, record, NAME.env, env));
-    for (const o of objects.slice(deployIndex)) await this.kube.apply(o);
+    // The route goes before the pod: with a route to a pod that is ending, Traefik answers with its bare "no available server".
     if (!hasRoute(record)) await this.kube.delete(objectPath(ingress(this.t, record)));
+    for (const o of objects.slice(deployIndex)) await this.kube.apply(o);
+  }
+
+  /** A running pod is about to be replaced by one with another image, port or start time. */
+  private async replacesPod(record: RentalRecord): Promise<boolean> {
+    const old = await this.deploymentOf(record);
+    if (!old?.spec?.replicas) return false;
+    const key = (d: DeploymentObj): string => JSON.stringify([d.spec?.template?.spec?.containers[0]?.image, d.spec?.template?.spec?.containers[0]?.ports?.[0]?.containerPort, d.spec?.template?.metadata?.annotations?.['crisper.homes/rollout']]);
+    return key(old) !== key(deployment(this.t, record) as DeploymentObj);
   }
 
   /** Current view, announced as rental.state_changed when it changed. */
@@ -165,6 +184,7 @@ export class Rentals {
   put(rentalId: string, ownerSub: string, plan: Plan, spec: Spec, env: AppEnv | undefined): Promise<RentalView> {
     return this.store.withRental(rentalId, async () => {
       if (await this.store.getTombstone(rentalId)) throw new Conflict('rental_deleted', 'This rental was deleted');
+      if (spec.exposure === 'public' && !this.limits.publicExposure) throw new Conflict('exposure_locked', EXPOSURE_LOCKED);
       if (!spec.image && !this.parts.builds) throw new InvalidInput('building from git is not configured on this server');
       if ((plan.extra?.database_mib ?? 0) > 0 && !this.parts.studentDb) throw new InvalidInput('databases are not configured on this server');
       const existing = await this.load(rentalId);
@@ -309,11 +329,22 @@ export class Rentals {
     });
   }
 
-  /** Removes the namespace (volume included), database, images and name claims, also those left by a PUT that failed half way. */
-  delete(rentalId: string): Promise<{ rental_id: string; state: 'deleted' }> {
+  /**
+   * Removes the namespace (volume included), database, images and name claims, also those left by a PUT that failed half way.
+   * A finished last copy stays its 7 days, unless `copies` is set ("delete permanently").
+   */
+  delete(rentalId: string, copies = false): Promise<{ rental_id: string; state: 'deleted' }> {
     return this.store.withRental(rentalId, async () => {
       const deleted = { rental_id: rentalId, state: 'deleted' as const };
-      if (await this.store.getTombstone(rentalId)) return deleted;
+      const removeCopies = async () => {
+        if (!copies) return;
+        if (this.parts.exports) await this.parts.exports.removeAll(rentalId);
+        else if (await this.store.hasCopies(rentalId)) throw new Conflict('exports_unavailable', 'The copies cannot be removed: the storage for exports is switched off');
+      };
+      if (await this.store.getTombstone(rentalId)) {
+        await removeCopies();
+        return deleted;
+      }
       const existing = await this.load(rentalId);
       const known = await this.store.known(rentalId);
       if (existing) {
@@ -325,6 +356,7 @@ export class Rentals {
       for (const id of await this.store.cancelBuilds(rentalId, 'The rental was deleted.')) await this.parts.builds?.removeJob(id);
       await this.parts.studentDb?.drop(rentalId);
       await this.parts.registry?.prune(repository(rentalId));
+      await removeCopies();
       // Last: until everything is gone a repeated DELETE runs all steps again.
       await this.store.tombstone({
         rentalId,
@@ -342,7 +374,11 @@ export class Rentals {
       if (record.plan.storage_gib === 0 && !record.has_database) return this.store.emptyExport(rentalId, record.owner_sub, 'This app has no stored data.');
       if (!this.parts.exports) throw new Conflict('exports_unavailable', 'Exports are not configured on this server');
       if (record.has_database) await this.parts.studentDb?.allowLogin(rentalId);
-      return this.parts.exports.start(record);
+      // An app made by an older version has a quota without room for the packed copy.
+      await this.kube.apply(resourceQuota(this.t, record));
+      await this.kube.apply(limitRange(this.t, record));
+      const built = record.spec.image ? undefined : (await this.store.builds(rentalId)).find((b) => b.state === 'succeeded');
+      return this.parts.exports.start(record, built?.commit_sha ?? undefined);
     });
   }
 
@@ -406,14 +442,17 @@ export class Rentals {
     });
   }
 
-  /** A visitor came to an address without a route of its own. Starts the app if it is asleep. */
+  /** A visitor came to a site that cannot answer itself. Starts the app if it is asleep. */
   async wake(app: string): Promise<WakeResult> {
     const claim = await this.kube.get<KubeObject & { data?: { rental_id?: string } }>(pathFor('v1', 'ConfigMap', this.t.systemNamespace, claimName(app)));
     const found = claim?.data?.rental_id && (await this.load(claim.data.rental_id));
     if (!found || found.ns.status?.phase === 'Terminating' || found.record.spec.app !== app) return 'unknown';
     const { record } = found;
     if (record.desired === 'suspended') return 'stopped';
-    if (!imageOf(record)) return (await this.store.latestBuild(record.rental_id))?.state === 'failed' ? 'failed' : 'building';
+    if (!imageOf(record)) return (await this.store.latestBuild(record.rental_id))?.state === 'failed' ? 'build_failed' : 'building';
+    // A first start, a new version taking over, or a crash: the ingress controller has no route to a pod that answers.
+    if (record.swapping) await this.finishStart(record.rental_id);
+    if (!record.idle) return (await this.view(record)).state === 'failed' ? 'broken' : 'starting';
     if (record.idle === 'asleep') {
       await this.store.withRental(record.rental_id, async () => {
         const now = await this.live(record.rental_id);
@@ -422,18 +461,28 @@ export class Rentals {
         await this.reconcile(next);
         await this.announce(next);
       });
-    } else if (record.idle === 'waking') await this.finishWaking(record.rental_id);
-    return 'starting';
+    } else await this.finishStart(record.rental_id);
+    return 'waking';
   }
 
-  /** Gives a woken app its route back when it is ready, or when it does not start: then everybody sees the usual error. */
-  private finishWaking(rentalId: string): Promise<void> {
+  /** Gives a woken or replaced app its route back when it is ready, or when it does not start: then everybody sees the usual error. */
+  private finishStart(rentalId: string): Promise<void> {
     return this.store.withRental(rentalId, async () => {
-      const { idle, ...record } = await this.live(rentalId);
-      if (idle !== 'waking') return;
+      const { idle, swapping, ...record } = await this.live(rentalId);
+      if (idle === 'asleep' || (!idle && !swapping)) return;
       if (!(await this.available(record)) && (await this.view(record)).state !== 'failed') return;
       await this.reconcile(record);
       await this.announce(record);
+    });
+  }
+
+  /** Remembers that a volume is nearly too large for a last copy. A gap between on and off, so a size near the limit does not flip it. */
+  async noteSize(old: RentalRecord, usedBytes: number): Promise<void> {
+    const large = usedBytes > (old.large_data ? 1.4 : 1.5) * 1024 ** 3;
+    if (!this.parts.exports || large === !!old.large_data) return;
+    await this.store.withRental(old.rental_id, async () => {
+      const { large_data: _, ...record } = await this.live(old.rental_id);
+      await this.kube.apply(namespaceObject(this.t, { ...record, ...(large ? { large_data: true } : {}) }));
     });
   }
 
@@ -442,7 +491,10 @@ export class Rentals {
   }
 
   private async available(record: RentalRecord): Promise<boolean> {
-    return ((await this.deploymentOf(record))?.status?.availableReplicas ?? 0) >= 1;
+    const d = await this.deploymentOf(record);
+    const s = d?.status;
+    // Not the pod of the version before, whose numbers stay for a moment after a change.
+    return !!s && (s.availableReplicas ?? 0) >= 1 && (s.updatedReplicas ?? 1) >= 1 && (s.observedGeneration ?? Infinity) >= ((d.metadata.generation as number | undefined) ?? 0);
   }
 
   /** Controller pass for one rental: run time limit, a woken app, repair, then announce what changed on the cluster. */
@@ -452,7 +504,7 @@ export class Rentals {
       await this.suspend(record.rental_id, 'The app was stopped because its maximum run time is over. Its data is kept.');
       return;
     }
-    if (record.idle === 'waking') await this.finishWaking(record.rental_id);
+    if (record.idle === 'waking' || record.swapping) await this.finishStart(record.rental_id);
     await this.store.withRental(record.rental_id, async () => {
       const existing = await this.load(record.rental_id);
       if (!existing || existing.ns.status?.phase === 'Terminating') return;
@@ -486,7 +538,7 @@ export class Rentals {
     if (record.idle === 'asleep') return view('running', 'The app is asleep because nobody visited it. The next visit starts it. Background work is paused until then.');
     const nsName = namespaceName(this.t, record.rental_id);
     const dep = await this.deploymentOf(record);
-    if ((dep?.status?.availableReplicas ?? 0) >= 1) return view('running', 'The app is running.');
+    if ((dep?.status?.availableReplicas ?? 0) >= 1) return view('running', record.large_data ? `The app is running. ${LARGE_DATA}` : 'The app is running.');
     const pods = await this.kube.list<PodObj>(pathFor('v1', 'Pod', nsName), `${LABEL.component}=app`);
     if (record.idle !== 'waking' && pods.some((p) => p.status?.conditions?.some((c) => c.type === 'PodScheduled' && c.status === 'False' && c.reason === 'Unschedulable'))) {
       return view('pending', 'The server is full right now. The app starts as soon as there is room.');

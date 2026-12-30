@@ -151,7 +151,7 @@ describe('lifecycle with the backend token', () => {
     await admin.patch(`${pathFor('apps/v1', 'Deployment', `rental-${id}`, 'app')}/status`, { status: { replicas: 1, readyReplicas: 1, updatedReplicas: 1, availableReplicas: 1 } });
     expect(await rentals.sleep(id)).toBe(true);
     expect([await replicas(), await route()]).toEqual([0, undefined]);
-    expect(await rentals.wake('real-app')).toBe('starting');
+    expect(await rentals.wake('real-app')).toBe('waking');
     await controller.tick();
     expect(await replicas()).toBe(1);
     expect(await route()).toBeDefined();

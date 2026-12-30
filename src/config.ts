@@ -6,6 +6,10 @@ export interface Config {
   wakerPort: number;
   /** The API over TLS, for the core on another machine. Unset in dev. */
   tls: { port: number; certFile: string; keyFile: string } | undefined;
+  /** Accept spec.exposure "public". It is only a mark: nothing here opens a site to the internet. */
+  publicExposure: boolean;
+  /** /readyz waits for the sign-in's keys. Not on a laptop, where the tests bring their own. */
+  checkKeys: boolean;
   /** Builds of one rental within 24 hours. */
   buildsPerDay: number;
   /** 0: apps never sleep. */
@@ -219,6 +223,8 @@ function readConfig(env: NodeJS.ProcessEnv): Config {
     uploadPort: num(env, 'UPLOAD_PORT', 8081),
     wakerPort: num(env, 'WAKER_PORT', 8082),
     tls: env.TLS_CERT_FILE ? { port: num(env, 'TLS_PORT', 8443), certFile: env.TLS_CERT_FILE, keyFile: need(env, 'TLS_KEY_FILE') } : undefined,
+    publicExposure: env.PUBLIC_EXPOSURE_ENABLED === '1',
+    checkKeys: !LOCAL_ENVS.has(env.ENV_NAME ?? 'dev'),
     buildsPerDay: num(env, 'BUILDS_PER_DAY', 20),
     idleSleepMinutes,
     // Every awake app holds memory, so many apps are only possible when unused ones sleep.
@@ -229,7 +235,7 @@ function readConfig(env: NodeJS.ProcessEnv): Config {
     amqpUrl: env.AMQP_URL || undefined,
     outboxRetentionDays: num(env, 'OUTBOX_RETENTION_DAYS', 14),
     issuer,
-    jwksUri: env.OIDC_JWKS_URI ?? `${issuer}/jwks`,
+    jwksUri: env.OIDC_JWKS_URI || `${issuer}/jwks`,
     audience: env.RENTAL_AUDIENCE ?? 'urn:crisper:rental',
     allowedClients: list(env.ALLOWED_CLIENTS, 'rental-service'),
     maxProcesses: num(env, 'MAX_PROCESSES_NODE_LIMIT', 1024),

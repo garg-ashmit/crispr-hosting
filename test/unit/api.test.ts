@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair } from 'jose';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import { buildApp } from '../../src/app.js';
+import { buildApp, keysReadable } from '../../src/app.js';
 import { registerRentalApi } from '../../src/api.js';
 import { pathFor } from '../../src/kube/client.js';
 import { Rentals } from '../../src/rentals.js';
@@ -67,6 +68,34 @@ describe('standard endpoints', () => {
     expect(r.statusCode).toBe(503);
     expect(r.headers['content-type']).toContain('application/problem+json');
     expect((await app.inject({ url: '/metrics' })).body).toContain('http_requests_total');
+  });
+});
+
+it('readiness notices a wrong address of the sign-in keys, and does not depend on them later', async () => {
+  let answer: { status: number; body: string } = { status: 404, body: 'not here' };
+  const s = createServer((_q, r) => r.writeHead(answer.status).end(answer.body)).listen(0, '127.0.0.1');
+  await new Promise((r) => s.once('listening', r));
+  const check = keysReadable(`http://127.0.0.1:${(s.address() as { port: number }).port}/jwks`);
+  await expect(check()).rejects.toThrow(/OIDC_JWKS_URI/);
+  for (const body of ['<html>', '{"keys":[]}', '{}']) { answer = { status: 200, body }; await expect(check()).rejects.toThrow(/no keys/); }
+  answer = { status: 200, body: '{"keys":[{"kid":"1"}]}' };
+  await check();
+  answer = { status: 500, body: '' };
+  await check();
+  s.close();
+});
+
+describe('visible on the internet', () => {
+  it('is locked: the core can ask, and gets 409; campus is the default', async () => {
+    expect((await app.inject({ url: '/v1/capabilities' })).statusCode).toBe(401);
+    expect((await app.inject({ url: '/v1/capabilities', headers: auth })).json()).toEqual({ public_exposure: false, reason: expect.stringMatching(/campus/) });
+    const spec = (exposure: unknown) => body({ spec: { app: 'my-app', image: 'x/y:1', exposure } });
+    const id = randomUUID();
+    const r = await put(id, spec('public'));
+    expect([r.statusCode, r.json().code]).toEqual([409, 'exposure_locked']);
+    expect((await put(id, spec('everybody'))).statusCode).toBe(400);
+    expect((await put(id, spec('campus'))).statusCode).toBe(202);
+    expect((await put(id, spec('public'))).statusCode).toBe(409);
   });
 });
 

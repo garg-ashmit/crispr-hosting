@@ -3,12 +3,13 @@ import { Agent, fetch } from 'undici';
 import type { KubeSettings, TemplateSettings, UsageSettings } from './config.js';
 import { type HttpKube, type Kube, type KubeObject, pathFor } from './kube/client.js';
 import type { Reading } from './store.js';
-import { type RentalRecord, LABEL, namespaceName } from './template.js';
+import { type RentalRecord, LABEL, NAME, namespaceName } from './template.js';
 
 export interface PodStats {
   podRef: { name: string; namespace: string; uid: string };
   cpu?: { usageCoreNanoSeconds?: number };
   memory?: { workingSetBytes?: number };
+  volume?: { usedBytes?: number; pvcRef?: { name: string } }[];
   network?: { txBytes?: number; interfaces?: { name: string; txBytes?: number }[] };
 }
 
@@ -45,12 +46,14 @@ export async function readUsage(kube: Kube, stats: StatsSource, t: TemplateSetti
     const ns = namespaceName(t, r.rental_id);
     const pods = await kube.list<PodObj>(pathFor('v1', 'Pod', ns), `${LABEL.component}=app`);
     const ready = pods.flatMap((p) => p.status?.conditions ?? []).find((c) => c.type === 'Ready' && c.status === 'True' && c.lastTransitionTime);
+    const used = (byNamespace.get(ns) ?? []).flatMap((p) => p.volume ?? []).find((v) => v.pvcRef?.name === NAME.data)?.usedBytes;
     return {
       rentalId: r.rental_id,
       ownerSub: r.owner_sub,
       runningSince: ready ? new Date(ready.lastTransitionTime!) : undefined,
       // The space is reserved for the student whether it is full or not, and also while suspended.
       storageBytes: r.plan.storage_gib * 1024 ** 3,
+      ...(used === undefined ? {} : { usedBytes: used }),
       pods: (byNamespace.get(ns) ?? []).map((p) => ({
         uid: p.podRef.uid,
         cpuNs: p.cpu?.usageCoreNanoSeconds ?? 0,

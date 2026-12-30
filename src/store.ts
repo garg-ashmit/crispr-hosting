@@ -46,6 +46,8 @@ export interface Reading {
   /** When the app became ready; undefined when it is not running. */
   runningSince: Date | undefined;
   storageBytes: number;
+  /** What is really on the volume, when the kubelet knows it. */
+  usedBytes?: number;
   pods: { uid: string; cpuNs: number; txBytes: number; memoryBytes: number }[];
 }
 
@@ -257,6 +259,14 @@ export class Store {
     return (await this.pool.query<Export>(`SELECT ${EXPORT_COLUMNS} FROM exports WHERE state <> 'running' AND updated_at < now() - make_interval(days => $1)`, [days])).rows;
   }
 
+  async exportsOf(rentalId: string): Promise<Export[]> {
+    return (await this.pool.query<Export>(`SELECT ${EXPORT_COLUMNS} FROM exports WHERE rental_id = $1`, [rentalId])).rows;
+  }
+
+  async hasCopies(rentalId: string): Promise<boolean> {
+    return (await this.exportsOf(rentalId)).some((x) => x.object_key);
+  }
+
   async removeExport(id: string): Promise<void> {
     await this.pool.query('DELETE FROM exports WHERE id = $1', [id]);
   }
@@ -266,8 +276,10 @@ export class Store {
     return (await this.pool.query<Export>(`UPDATE exports SET token_hash = NULL, updated_at = now() WHERE id = $1 AND token_hash = $2 AND state = 'running' RETURNING ${EXPORT_COLUMNS}`, [id, sha256(token)])).rows[0];
   }
 
-  async uploaded(id: string, bytes: number): Promise<void> {
-    await this.pool.query('UPDATE exports SET bytes = $2, updated_at = now() WHERE id = $1', [id, bytes]);
+  /** false: the export was removed or given up meanwhile. */
+  async uploaded(id: string, bytes: number): Promise<boolean> {
+    const { rowCount } = await this.pool.query(`UPDATE exports SET bytes = $2, updated_at = now() WHERE id = $1 AND state = 'running'`, [id, bytes]);
+    return !!rowCount;
   }
 
   async finishExport(id: string, state: 'ready' | 'failed', message: string): Promise<void> {

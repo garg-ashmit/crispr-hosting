@@ -2,12 +2,13 @@
  * The whole journey against the backend running in the local cluster, through its real API: build from git, serve, store, export, meter, delete.
  * Needs the internet (git, base images), so it only runs with E2E=1. Adds a key server and a Garage (S3) to the throwaway cluster.
  */
-import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { zstdDecompressSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DOMAIN, SYS, apply, auth, boxed, built, call, deployment, forward, inside, kubectl, secrets, service, settings, sh, sleep, start, stopForwards, until, visit as visitApp } from './api.js';
 
@@ -22,6 +23,8 @@ const NO_DOCKERFILE = [
 const id = randomUUID();
 const ns = `rental-${id}`;
 const app = `e2e-${id.slice(0, 6)}`;
+// The backend's key may only write; the core (here: this test) reads.
+const readKey = { id: `GK${randomBytes(12).toString('hex')}`, secret: randomBytes(32).toString('hex') };
 const s3Key = { id: `GK${randomBytes(12).toString('hex')}`, secret: randomBytes(32).toString('hex') };
 let s3: S3Client;
 const visit = (name = app) => visitApp(name);
@@ -46,10 +49,12 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     await garageCli('layout', 'apply', '--version', '1');
     await garageCli('bucket', 'create', 'exports');
     await garageCli('key', 'import', '--yes', s3Key.id, s3Key.secret);
-    await garageCli('bucket', 'allow', '--read', '--write', 'exports', '--key', s3Key.id);
+    await garageCli('bucket', 'allow', '--write', 'exports', '--key', s3Key.id);
+    await garageCli('key', 'import', '--yes', readKey.id, readKey.secret);
+    await garageCli('bucket', 'allow', '--read', 'exports', '--key', readKey.id);
     await kubectl('patch', 'secret', 'hosting-backend', '-n', SYS, '--type=merge', '-p', JSON.stringify({ stringData: { S3_ACCESS_KEY: s3Key.id, S3_SECRET_KEY: s3Key.secret } }));
     await start({ S3_ENDPOINT: `http://e2e-garage.${SYS}.svc:3900`, USAGE_INTERVAL_SECONDS: '15', IDLE_SLEEP_MINUTES: '0' });
-    s3 = new S3Client({ endpoint: await forward('service/e2e-garage', 3900), region: 'garage', forcePathStyle: true, credentials: { accessKeyId: s3Key.id, secretAccessKey: s3Key.secret } });
+    s3 = new S3Client({ endpoint: await forward('service/e2e-garage', 3900), region: 'garage', forcePathStyle: true, credentials: { accessKeyId: readKey.id, secretAccessKey: readKey.secret } });
   });
   afterAll(async () => {
     await call('DELETE', `rentals/${id}`).catch(() => undefined);
@@ -62,6 +67,7 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     const r = await call('PUT', `rentals/${id}`, body);
     expect(r.status, r.text).toBe(202);
     expect(r.json.state).toBe('pending');
+    expect(await until('the waiting page', 20, async () => { const v = await visit(); return v.includes('being built') && v; })).toMatch(/503$/);
     const { build, log } = await built(id);
     expect(build).toMatchObject({ state: 'succeeded', commit_sha: expect.stringMatching(/^[0-9a-f]{40}$/) });
     expect(log).toContain('--- build');
@@ -72,21 +78,44 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     expect((await call('GET', `rentals/${id}/logs`)).text).toMatch(/8080/);
   });
 
-  it('keeps files and a database, and exports both', async () => {
-    await inside(ns, 'echo hello > /data/hello.txt && psql "$DATABASE_URL" -c "CREATE TABLE t AS SELECT 4242 AS answer"');
+  const copies = async () => ((await s3.send(new ListObjectsV2Command({ Bucket: 'exports' }))).Contents ?? []).filter((o) => o.Key!.includes(id));
+  const makeCopy = async () => {
     const x = (await call('POST', `rentals/${id}/export`)).json;
-    const done = await until('the export', 180, async () => { const v = (await call('GET', `rentals/${id}/exports/${x.export_id}`)).json; return v.state !== 'running' && v; });
-    expect(done).toMatchObject({ state: 'ready', bucket: 'exports' });
+    return until('the copy', 240, async () => { const v = (await call('GET', `rentals/${id}/exports/${x.export_id}`)).json; return v.state !== 'running' && v; });
+  };
+
+  it('makes a last copy of files and database; its dump can be loaded again', async () => {
+    await inside(ns, 'mkdir -p /data/node_modules/x /data/pictures && echo big > /data/node_modules/x/f && echo hello > "/data/pictures/my cat.txt" && psql "$DATABASE_URL" -c "CREATE TABLE t AS SELECT 4242 AS answer"');
+    const done = await makeCopy();
+    expect(done, done.message).toMatchObject({ state: 'ready', bucket: 'exports', key: expect.stringMatching(/\.tar\.zst$/) });
     const dir = mkdtempSync(path.join(tmpdir(), 'e2e-'));
     try {
       const o = await s3.send(new GetObjectCommand({ Bucket: 'exports', Key: done.key }));
-      writeFileSync(`${dir}/x.tgz`, await o.Body!.transformToByteArray());
-      const show = async (f: string) => (await sh('tar', ['-xzOf', `${dir}/x.tgz`, f])).stdout;
-      expect(await show('data/hello.txt')).toBe('hello\n');
-      expect(await show('database/dump.sql')).toContain('4242');
+      const packed = await o.Body!.transformToByteArray();
+      expect(packed.length).toBe(done.bytes);
+      writeFileSync(`${dir}/x.tar`, zstdDecompressSync(packed));
+      const show = async (f: string) => (await sh('tar', ['-xOf', `${dir}/x.tar`, f])).stdout;
+      const names = (await sh('tar', ['-tf', `${dir}/x.tar`])).stdout;
+      expect(names).not.toMatch(/node_modules/);
+      expect(await show('data/pictures/my cat.txt')).toBe('hello\n');
+      const about = await show('about/ABOUT.txt');
+      expect(about).toContain(GIT_URL);
+      expect(about).toMatch(/running: [0-9a-f]{40}/);
+      const dump = Buffer.from(await show('database/dump.sql')).toString('base64');
+      expect(await inside(ns, `psql -q "$DATABASE_URL" -c 'DROP TABLE t' && echo ${dump} | base64 -d | psql -q -v ON_ERROR_STOP=1 "$DATABASE_URL" >/dev/null && psql -At "$DATABASE_URL" -c 'SELECT answer FROM t'`)).toBe('4242');
     } finally {
       rmSync(dir, { recursive: true });
     }
+  });
+
+  it('removes a copy after 7 days', async () => {
+    const sql = (q: string) => kubectl('exec', '-n', SYS, 'deployment/hosting-postgres', '--', 'psql', '-U', 'postgres', '-d', 'hosting', '-Atc', q);
+    const { key } = await makeCopy();
+    expect((await copies()).length).toBe(2);
+    await sql(`UPDATE exports SET updated_at = now() - interval '8 days' WHERE rental_id = '${id}' AND object_key <> '${key}'`);
+    await settings({}); // old copies are looked for at the start and then every hour
+    await until('the old copy to go', 60, async () => (await copies()).length === 1);
+    expect((await s3.send(new HeadObjectCommand({ Bucket: 'exports', Key: key }))).ContentLength).toBeGreaterThan(0);
   });
 
   it.runIf(inVm)('a volume cannot hold more than the plan, and is usable again after cleaning up', async () => {
@@ -111,7 +140,7 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     expect((await call('PATCH', `rentals/${id}/env`, { set: { WHOAMI_NAME: 'changed-name' } })).status).toBe(202);
     await until('the new name', 120, async () => (await visit()).includes('changed-name'));
     expect((await call('POST', `rentals/${id}/suspend`)).json.state).toBe('suspended');
-    await until('the app to stop', 60, async () => !(await visit()).endsWith('200'));
+    await until('the page of a stopped site', 60, async () => (await visit()).includes('This site is stopped'));
     await call('POST', `rentals/${id}/resume`);
     await until('the app to return', 120, async () => (await visit()).endsWith('200'));
   });
@@ -120,16 +149,19 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     const again = await call('POST', `rentals/${id}/builds`);
     expect(again.status, again.text).toBe(202);
     const down: number[] = [];
+    const seen = new Set<string>();
+    const look = async () => { const v = await visit(); const ok = v.endsWith('200'); if (!ok) { down.push(Date.now()); seen.add(v); } return ok; };
     const end = await until('the second build', 900, async () => {
-      if (!(await visit()).endsWith('200')) down.push(Date.now());
+      await look();
       const b = (await call('GET', `rentals/${id}/builds`)).json.items.find((x: any) => x.id === again.json.id);
       return ['succeeded', 'failed'].includes(b.state) && b;
     });
     expect(end).toMatchObject({ state: 'succeeded', stack: 'dockerfile' });
-    await until('the new version', 90, async () => { const ok = (await visit()).endsWith('200'); if (!ok) down.push(Date.now()); return ok; });
+    await until('the new version', 90, look);
     const pause = down.length ? (down.at(-1)! - down[0]!) / 1000 : 0;
     console.log(`pause: about ${Math.round(pause)} s`);
     expect(pause).toBeLessThan(60);
+    expect([...seen].join('\n')).not.toMatch(/no available server|404$/m); // our own page, never the bare one
   }, 960_000);
 
   it('sleeps when nobody visits it, and the next visit wakes it', async () => {
@@ -200,5 +232,9 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     expect(await kubectl('exec', '-n', 'hosting-databases', 'deployment/student-postgres', '--', 'psql', '-U', 'postgres', '-Atc', `SELECT count(*) FROM pg_database WHERE datname = 'r_${id.replaceAll('-', '')}'`)).toBe('0');
     await until('its volume to go', 60, async () => !(await kubectl('get', 'pv', volume, '--ignore-not-found')));
     expect(await visit()).toMatch(/no site here[\s\S]*404$/);
+    // The last copy stays for the student, until "delete permanently".
+    expect((await copies()).length).toBe(1);
+    expect((await call('DELETE', `rentals/${id}?copies=delete`)).json.state).toBe('deleted');
+    expect(await copies()).toEqual([]);
   });
 });

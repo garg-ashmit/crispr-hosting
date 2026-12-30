@@ -1,23 +1,36 @@
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from 'node:http';
 
-export type WakeResult = 'starting' | 'building' | 'stopped' | 'failed' | 'unknown';
+export type WakeResult = 'waking' | 'starting' | 'building' | 'build_failed' | 'broken' | 'stopped' | 'unknown';
 
-const TEXT: Record<WakeResult, { status: number; title: string; text: string }> = {
-  starting: { status: 503, title: 'This site is waking up', text: 'It was asleep because nobody visited it for a while. It opens by itself in a few seconds.' },
-  building: { status: 503, title: 'This site is being built', text: 'It opens by itself when it is ready.' },
-  stopped: { status: 503, title: 'This site is stopped', text: 'Its owner can start it again.' },
-  failed: { status: 503, title: 'This site does not start', text: 'Its owner can see the reason in the log.' },
+/** reload: seconds until the page asks again by itself. */
+const TEXT: Record<WakeResult | 'busy', { status: number; reload?: number; title: string; text: string }> = {
+  waking: { status: 503, reload: 2, title: 'This site is waking up', text: 'It was asleep because nobody visited it for a while. It opens by itself in a few seconds.' },
+  starting: { status: 503, reload: 3, title: 'This site is starting', text: 'It opens by itself in a few seconds.' },
+  building: { status: 503, reload: 5, title: 'This site is being built', text: 'It opens by itself in about a minute.' },
+  build_failed: { status: 503, reload: 30, title: 'The last build failed', text: 'The owner of this site sees the reason.' },
+  broken: { status: 503, reload: 30, title: 'This site does not start', text: 'The owner of this site sees the reason.' },
+  stopped: { status: 503, reload: 30, title: 'This site is stopped', text: 'Its owner can start it again.' },
+  busy: { status: 503, reload: 5, title: 'Please wait a moment', text: 'This page tries again by itself.' },
   unknown: { status: 404, title: 'There is no site here', text: 'Check the address.' },
 };
-const RELOADS: ReadonlySet<WakeResult> = new Set<WakeResult>(['starting', 'building']);
+const MOVING: ReadonlySet<string> = new Set(['waking', 'starting', 'building', 'busy']);
 const CACHE_MS = 1500;
 const CACHE_SIZE = 1000;
 const MAX_LOOKUPS = 20;
 
-const page = (r: WakeResult): string => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">${RELOADS.has(r) ? '<meta http-equiv="refresh" content="2">' : ''}<title>${TEXT[r].title}</title><style>:root{color-scheme:light dark}body{font:1.1rem/1.5 system-ui,sans-serif;max-width:32rem;margin:20vh auto;padding:0 1.5rem}h1{font-size:1.5rem}</style></head><body><h1>${TEXT[r].title}</h1><p>${TEXT[r].text}</p></body></html>`;
+const STYLE = `:root{color-scheme:light}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3faf8;color:#17322c;font:1.05rem/1.55 system-ui,sans-serif}
+main{box-sizing:border-box;width:min(30rem,calc(100% - 2rem));padding:2.25rem 2rem;background:#fff;border:1px solid #d5ebe6;border-top:5px solid #1FAE98;border-radius:14px}
+h1{margin:0 0 .5rem;font-size:1.45rem;line-height:1.25}p{margin:0;color:#46625b}
+.bar{height:6px;margin-top:1.6rem;border-radius:3px;background:#d9f1ec;overflow:hidden}.bar i{display:block;width:35%;height:100%;border-radius:3px;background:#1FAE98;animation:go 1.6s ease-in-out infinite alternate}
+@keyframes go{to{transform:translateX(186%)}}@media(prefers-reduced-motion:reduce){.bar i{animation:none;width:100%}}`;
+
+const page = (r: keyof typeof TEXT): string => {
+  const { title, text, reload } = TEXT[r];
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">${reload ? `<meta http-equiv="refresh" content="${reload}">` : ''}<title>${title}</title><style>${STYLE}</style></head><body><main><h1>${title}</h1><p>${text}</p>${MOVING.has(r) ? '<div class="bar"><i></i></div>' : ''}</main></body></html>`;
+};
 
 /**
- * Answers for every student site that has no route of its own: asleep, still being built, stopped, or not existing. A visit to a sleeping
+ * Answers for every student site that cannot answer itself: asleep, being built, starting, stopped, broken, or not existing. A visit to a sleeping
  * app starts it. The ingress controller sends requests from the internet here, so this listener does nothing else, reads no body and
  * uses nothing of the request but the host name.
  */
@@ -44,20 +57,18 @@ export function buildWaker(appsDomain: string, wake: (app: string) => Promise<Wa
     return result;
   }
 
-  function answer(req: IncomingMessage, res: ServerResponse, r: WakeResult): void {
+  function answer(req: IncomingMessage, res: ServerResponse, r: keyof typeof TEXT): void {
     const html = (req.headers.accept ?? '').includes('text/html');
-    res.writeHead(TEXT[r].status, {
+    const { status, title, text, reload } = TEXT[r];
+    res.writeHead(status, {
       'content-type': html ? 'text/html; charset=utf-8' : 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
-      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", connection: 'close', ...(RELOADS.has(r) ? { 'retry-after': '3' } : {}),
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", connection: 'close', ...(reload ? { 'retry-after': String(reload) } : {}),
     });
-    res.end(req.method === 'HEAD' ? undefined : html ? page(r) : `${TEXT[r].title}. ${TEXT[r].text}\n`);
+    res.end(req.method === 'HEAD' ? undefined : html ? page(r) : `${title}. ${text}\n`);
   }
 
   const server = createServer({ maxHeaderSize: 16 * 1024, requestTimeout: 10_000, headersTimeout: 5000 }, (req, res) => {
-    look(req.headers.host ?? '').then(
-      (r) => (r ? answer(req, res, r) : res.writeHead(503, { 'retry-after': '3', connection: 'close' }).end()),
-      (e: unknown) => { onError(e); res.writeHead(503, { 'retry-after': '5', connection: 'close' }).end(); },
-    );
+    look(req.headers.host ?? '').then((r) => answer(req, res, r ?? 'busy'), (e: unknown) => { onError(e); answer(req, res, 'busy'); });
   });
   server.maxConnections = 500;
   return server;

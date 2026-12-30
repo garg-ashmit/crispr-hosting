@@ -78,7 +78,12 @@ export class Controller {
       }
       if (now - this.lastUsage >= d.usage.intervalSeconds * 1000) {
         this.lastUsage = now;
-        await this.part('usage', async () => d.store.addUsage(await d.readUsage(all)));
+        let readings: Reading[] = [];
+        await this.part('usage', async () => { readings = await d.readUsage(all); await d.store.addUsage(readings); });
+        for (const x of readings) {
+          const r = all.find((a) => a.rental_id === x.rentalId);
+          if (r && x.usedBytes !== undefined) await this.part('sizes', () => d.rentals.noteSize(r, x.usedBytes!));
+        }
         await this.part('abuse', () => this.detectAbuse(all));
         await this.part('databases', () => this.enforceDatabases(all));
       }

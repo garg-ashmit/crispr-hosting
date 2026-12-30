@@ -24,6 +24,21 @@ export interface Deps {
 }
 
 /**
+ * Readiness: the sign-in's keys are where the settings say. A wrong address would refuse every call of the core while all looks well.
+ * Only until they were read once: later the sign-in may be down for a while, and student sites must still wake up.
+ */
+export function keysReadable(uri: string): () => Promise<void> {
+  let seen = false;
+  return async () => {
+    if (seen) return;
+    const res = await fetch(uri, { signal: AbortSignal.timeout(3000) });
+    const body = (res.ok ? await res.json().catch(() => undefined) : undefined) as { keys?: unknown } | undefined;
+    if (!Array.isArray(body?.keys) || !body.keys.length) throw new Error(`no keys of the sign-in at OIDC_JWKS_URI ${uri} (status ${res.status})`);
+    seen = true;
+  };
+}
+
+/**
  * The HTTP listener with the standard endpoints (/healthz, /readyz, /metrics), X-Request-Id on every response,
  * JSON-line logs and RFC 9457 problem+json errors. Internal only: never routed through the public ingress.
  */
