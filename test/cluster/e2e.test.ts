@@ -53,7 +53,7 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     await garageCli('key', 'import', '--yes', readKey.id, readKey.secret);
     await garageCli('bucket', 'allow', '--read', 'exports', '--key', readKey.id);
     await kubectl('patch', 'secret', 'hosting-backend', '-n', SYS, '--type=merge', '-p', JSON.stringify({ stringData: { S3_ACCESS_KEY: s3Key.id, S3_SECRET_KEY: s3Key.secret } }));
-    await start({ S3_ENDPOINT: `http://e2e-garage.${SYS}.svc:3900`, USAGE_INTERVAL_SECONDS: '15', IDLE_SLEEP_MINUTES: '0' });
+    await start({ S3_ENDPOINT: `http://e2e-garage.${SYS}.svc:3900`, S3_EXPORTS_BUCKET: 'exports', USAGE_INTERVAL_SECONDS: '15', IDLE_SLEEP_MINUTES: '0' });
     s3 = new S3Client({ endpoint: await forward('service/e2e-garage', 3900), region: 'garage', forcePathStyle: true, credentials: { accessKeyId: readKey.id, secretAccessKey: readKey.secret } });
   });
   afterAll(async () => {

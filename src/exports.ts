@@ -222,7 +222,8 @@ export class Exports {
           // Admins need the reason; the job and its log are removed right after.
           const { log, tooLarge } = await this.reason(x);
           if (!tooLarge) onError(new Error(`export job failed: ${log.slice(-1000) || 'no log'}`), x.id);
-          await this.objects.delete(x.object_key);
+          // Without the storage it must still end: the core waits for it. What may be left there goes with the row after 7 days.
+          await this.objects.delete(x.object_key).catch((e: unknown) => onError(e, x.id));
           await this.store.finishExport(x.id, 'failed', tooLarge ? 'The copy would be larger than 2 GB, even compressed. Delete large files you do not need, or download them from your app, then try again.' : 'The copy failed. Try again.');
         } else continue;
         await this.kube.delete(this.jobPath(x));

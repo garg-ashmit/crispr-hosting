@@ -356,6 +356,16 @@ describe('exports', () => {
     expect(objects.data.size).toBe(0);
   });
 
+  it('ends as failed when the storage itself does not work', async () => {
+    const id = randomUUID();
+    await rentals.put(id, randomUUID(), plan(), { app: 'no-bucket', image: 'x/y:1' }, undefined);
+    const x = await rentals.startExport(id);
+    (kube.find('Job', `rental-${id}`, `export-${x.id}`) as any).status = { conditions: [{ type: 'Failed', status: 'True' }] };
+    objects.delete = async () => { throw new Error('NoSuchBucket'); };
+    await controller.tick();
+    expect((await rentals.getExport(id, x.id)).state).toBe('failed');
+  });
+
   it('of an app without stored data is empty, at once', async () => {
     const id = randomUUID();
     await rentals.put(id, randomUUID(), plan({ storage_gib: 0 }), { app: 'no-data', image: 'x/y:1' }, undefined);

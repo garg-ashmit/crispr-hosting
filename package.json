@@ -17,7 +17,7 @@
     "test:portal": "vitest run test/portal",
     "test:broker": "vitest run test/broker",
     "test:apiserver": "vitest run test/apiserver",
-    "test:cluster": "vitest run test/cluster --testTimeout=300000 --hookTimeout=300000"
+    "test:cluster": "vitest run test/cluster --no-file-parallelism --testTimeout=300000 --hookTimeout=300000"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1189.0",

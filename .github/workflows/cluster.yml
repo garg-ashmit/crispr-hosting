@@ -1,4 +1,4 @@
-# The long tests, started by hand (Actions, cluster, Run workflow): about 50 minutes. Needed before a release and after a change to manifests, permissions or anything that builds pods.
+# The long tests, started by hand (Actions, cluster, Run workflow): about 60 minutes. Needed before a release and after a change to manifests, permissions or anything that builds pods.
 # "isolation" runs in k3d, which has no sandbox and no volume sizes. "gvisor" runs in a virtual machine set up like a real server. A server needs its own run too: deploy/test-isolation.sh.
 name: cluster
 on:
