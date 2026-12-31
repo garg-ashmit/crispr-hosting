@@ -4,6 +4,7 @@ import type { UsageSettings } from './config.js';
 import type { Builds } from './builds.js';
 import type { Exports } from './exports.js';
 import type { Rentals } from './rentals.js';
+import type { Restores } from './restores.js';
 import type { Reading, Store } from './store.js';
 import type { StudentDb } from './student-db.js';
 import type { RentalRecord } from './template.js';
@@ -19,6 +20,7 @@ export interface ControllerDeps {
   rentals: Rentals;
   builds?: Builds | undefined;
   exports?: Exports | undefined;
+  restores?: Restores | undefined;
   studentDb?: StudentDb | undefined;
   readUsage: (rentals: RentalRecord[]) => Promise<Reading[]>;
   usage: UsageSettings;
@@ -30,7 +32,7 @@ export interface ControllerDeps {
   errors?: Counter<'part'>;
 }
 
-/** Background work: builds, exports, state changes seen on the cluster, usage samples, abuse detection, clean-up. One replica at a time. */
+/** Background work: builds, exports, restores, state changes seen on the cluster, usage samples, abuse detection, clean-up. One replica at a time. */
 export class Controller {
   private lastUsage = 0;
   private lastPurge = 0;
@@ -64,6 +66,7 @@ export class Controller {
     return d.store.asController(async () => {
       await this.part('builds', async () => d.builds?.step(d.rentals, (e, build_id) => this.fail('builds', e, { build_id })));
       await this.part('exports', async () => d.exports?.step((e, export_id) => this.fail('exports', e, { export_id })));
+      await this.part('restores', async () => d.restores?.step(d.rentals, (e, rental_id) => this.fail('restores', e, { rental_id })));
       let all: RentalRecord[] = [];
       await this.part('list', async () => { all = await d.rentals.all(); });
       for (const r of all) await this.part('sync', () => d.rentals.sync(r));

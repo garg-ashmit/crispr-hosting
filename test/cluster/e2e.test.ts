@@ -23,7 +23,7 @@ const NO_DOCKERFILE = [
 const id = randomUUID();
 const ns = `rental-${id}`;
 const app = `e2e-${id.slice(0, 6)}`;
-// The backend's key may only write; the core (here: this test) reads.
+// The backend writes copies and reads them for a new app; the core (here: this test) only reads.
 const readKey = { id: `GK${randomBytes(12).toString('hex')}`, secret: randomBytes(32).toString('hex') };
 const s3Key = { id: `GK${randomBytes(12).toString('hex')}`, secret: randomBytes(32).toString('hex') };
 let s3: S3Client;
@@ -49,7 +49,7 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     await garageCli('layout', 'apply', '--version', '1');
     await garageCli('bucket', 'create', 'exports');
     await garageCli('key', 'import', '--yes', s3Key.id, s3Key.secret);
-    await garageCli('bucket', 'allow', '--write', 'exports', '--key', s3Key.id);
+    await garageCli('bucket', 'allow', '--read', '--write', 'exports', '--key', s3Key.id);
     await garageCli('key', 'import', '--yes', readKey.id, readKey.secret);
     await garageCli('bucket', 'allow', '--read', 'exports', '--key', readKey.id);
     await kubectl('patch', 'secret', 'hosting-backend', '-n', SYS, '--type=merge', '-p', JSON.stringify({ stringData: { S3_ACCESS_KEY: s3Key.id, S3_SECRET_KEY: s3Key.secret } }));
@@ -85,7 +85,7 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
   };
 
   it('makes a last copy of files and database; its dump can be loaded again', async () => {
-    await inside(ns, 'mkdir -p /data/node_modules/x /data/pictures && echo big > /data/node_modules/x/f && echo hello > "/data/pictures/my cat.txt" && psql "$DATABASE_URL" -c "CREATE TABLE t AS SELECT 4242 AS answer"');
+    await inside(ns, 'mkdir -p /data/node_modules/x /data/pictures && echo run > /data/tool && chmod 750 /data/tool && ln -s /data/pictures /data/link && echo big > /data/node_modules/x/f && echo hello > "/data/pictures/my cat.txt" && psql "$DATABASE_URL" -c "CREATE TABLE t AS SELECT 4242 AS answer"');
     const done = await makeCopy();
     expect(done, done.message).toMatchObject({ state: 'ready', bucket: 'exports', key: expect.stringMatching(/\.tar\.zst$/) });
     const dir = mkdtempSync(path.join(tmpdir(), 'e2e-'));
@@ -135,6 +135,43 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     expect(u.cpu_seconds).toBeLessThan(u.seconds_running);
     expect(u.memory_byte_seconds).toBeGreaterThan(1e6);
   });
+
+  it('says how full the server is and how much of its plan the app uses', async () => {
+    const c = (await call('GET', 'capacity')).json;
+    expect(c).toMatchObject({ state: expect.stringMatching(/^(normal|busy|full)$/), used: expect.any(Number) });
+    expect(c.used).toBeGreaterThanOrEqual(256);
+    expect(c.total).toBeGreaterThan(c.used);
+    const u = await until('numbers', 60, async () => { const v = (await call('GET', `rentals/${id}/usage`)).json; return v.memory_percent !== null && v.cpu_percent !== null && v; });
+    expect(u.state).toBe('running');
+    expect(u.memory_percent).toBeGreaterThan(0);
+    expect(u.memory_percent).toBeLessThan(80);
+    expect(u.cpu_percent).toBeLessThan(80);
+  });
+
+  it('runs a ready image from our own registry; one that is too large or wants administrator rights says so', async () => {
+    const plan = { cpu_millicores: 250, memory_mib: 128, storage_gib: 0, max_processes: 128, egress_mbps: 10 };
+    // One after the other: a cluster without root on a laptop holds only few network rules.
+    const try_ = async (name: string, spec: object, look: (rental: string, name: string) => Promise<void>) => {
+      const other = randomUUID();
+      const full = `${name}-${other.slice(0, 5)}`;
+      const r = await call('PUT', `rentals/${other}`, { owner_sub: randomUUID(), plan, spec: { app: full, ...spec } });
+      expect(r.status, r.text).toBe(202);
+      try {
+        await look(other, full);
+      } finally {
+        await call('DELETE', `rentals/${other}`);
+        await until('the namespace to go', 120, async () => !(await kubectl('get', 'namespace', `rental-${other}`, '--ignore-not-found')));
+      }
+    };
+    const failed = (rental: string) => until('the reason', 600, async () => { const v = (await call('GET', `rentals/${rental}`)).json; return v.state === 'failed' && v.message; });
+    await try_('img', { image: 'traefik/whoami:v1.10.3', env: { WHOAMI_PORT_NUMBER: '8080' } }, async (rental, name) => {
+      await built(rental);
+      await until('the page', 60, async () => (await visitApp(name)).endsWith('200'));
+      expect(await kubectl('get', 'pods', '-n', `rental-${rental}`, '-l', 'crisper.homes/component=app', '-o', 'jsonpath={.items[0].spec.containers[0].image}')).toMatch(/^registry\.hosting\.internal\/rentals\//);
+    });
+    await try_('img-large', { image: 'docker.io/pytorch/pytorch:latest' }, async (rental) => { expect(await failed(rental)).toMatch(/larger than 2 GB/); });
+    await try_('img-root', { image: 'nginx:1.29-alpine' }, async (rental) => { expect(await failed(rental)).toMatch(/needs administrator rights/); });
+  }, 1_000_000);
 
   it('changes the environment, stops, and starts again', async () => {
     expect((await call('PATCH', `rentals/${id}/env`, { set: { WHOAMI_NAME: 'changed-name' } })).status).toBe(202);
@@ -224,6 +261,13 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     }
   }, 1_000_000);
 
+  it('keeps base images and packages for the next build', async () => {
+    const kept = (kind: string) => kubectl('exec', '-n', 'hosting-cache', 'deployment/cache', '--', 'sh', '-c', `grep -rlam1 "^KEY: ${kind}:" /cache/data | wc -l`).then(Number);
+    expect(await kept('blob')).toBeGreaterThan(3);
+    expect(await kept('npm')).toBeGreaterThan(10); // express
+    expect(await kept('pip')).toBeGreaterThan(3); // flask
+  });
+
   it('deletes everything', async () => {
     const volume = await kubectl('get', 'pvc', 'data', '-n', ns, '-o', 'jsonpath={.spec.volumeName}');
     expect((await call('DELETE', `rentals/${id}`)).json).toEqual({ rental_id: id, state: 'deleted' });
@@ -232,7 +276,23 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     expect(await kubectl('exec', '-n', 'hosting-databases', 'deployment/student-postgres', '--', 'psql', '-U', 'postgres', '-Atc', `SELECT count(*) FROM pg_database WHERE datname = 'r_${id.replaceAll('-', '')}'`)).toBe('0');
     await until('its volume to go', 60, async () => !(await kubectl('get', 'pv', volume, '--ignore-not-found')));
     expect(await visit()).toMatch(/no site here[\s\S]*404$/);
-    // The last copy stays for the student, until "delete permanently".
+    // The last copy stays for the student: a new app can start with it ...
+    const [{ id: copy }] = JSON.parse(await kubectl('exec', '-n', SYS, 'deployment/hosting-postgres', '--', 'psql', '-U', 'postgres', '-d', 'hosting', '-Atc', `SELECT json_agg(json_build_object('id', id)) FROM exports WHERE rental_id = '${id}' AND state = 'ready'`));
+    const next = randomUUID();
+    try {
+      const again = { ...body, spec: { ...body.spec, image: 'traefik/whoami:v1.10.3', git_url: undefined }, restore_from: copy };
+      const r = await call('PUT', `rentals/${next}`, again);
+      expect(r.status, r.text).toBe(202);
+      await built(next);
+      await until('the new app', 90, async () => (await visit()).endsWith('200'));
+      expect(await inside(`rental-${next}`, `cd /data && cat "link/my cat.txt" && test -x tool && ls && psql -At "$DATABASE_URL" -c 'SELECT answer FROM t'`)).toBe('hello\nlink\npictures\ntool\n4242');
+      // Repeated: nothing is written over. Without the variables, which would restart the app.
+      expect((await call('PUT', `rentals/${next}`, { ...again, spec: { ...again.spec, env: undefined } })).status).toBe(202);
+      expect((await call('GET', `rentals/${next}`)).json.state).toBe('running');
+    } finally {
+      await call('DELETE', `rentals/${next}`);
+    }
+    // ... until "delete permanently".
     expect((await copies()).length).toBe(1);
     expect((await call('DELETE', `rentals/${id}?permanent=true`)).json.state).toBe('deleted');
     expect(await copies()).toEqual([]);

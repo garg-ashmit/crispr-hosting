@@ -32,8 +32,54 @@ if [ ! -d "$app" ]; then echo "The folder $ROOT_DIR does not exist in the reposi
 cd /src
 mv "$app" /src/repo
 mkdir /src/plan
-printf '[registry."docker.io"]\\n  mirrors = ["%s"]\\n' "$MIRROR" > /src/plan/buildkitd.toml
+printf '%s\\n' "$BUILDKIT_CONFIG" > /src/plan/buildkitd.toml
 printf %s "$commit" > /dev/termination-log`;
+
+/** Docker Hub: our cache first, then the public copy, then Docker Hub itself. In the words of BuildKit, and in those of skopeo. */
+const buildkitConfig = (b: BuildSettings): string => [
+  '[registry."docker.io"]', `  mirrors = [${[...(b.cacheHost ? [`${b.cacheHost}:8080`] : []), b.dockerHubMirror].map((m) => `"${m}"`).join(', ')}]`,
+  ...(b.cacheHost ? [`[registry."${b.cacheHost}:8080"]`, '  http = true'] : []),
+].join('\n');
+const registriesConfig = (b: BuildSettings): string => [
+  '[[registry]]', 'location = "docker.io"',
+  ...(b.cacheHost ? ['[[registry.mirror]]', `location = "${b.cacheHost}:8080"`, 'insecure = true'] : []),
+  '[[registry.mirror]]', `location = "${b.dockerHubMirror}"`,
+].join('\n');
+
+/** Where a RUN step finds the packages. A Dockerfile gets these only when it names them in an ARG line, as the generated ones do; they never reach the finished image. */
+const packageArgs = (cache: string): string[] => [
+  `npm_config_registry=http://${cache}:8081/`, `PIP_INDEX_URL=http://${cache}:8082/simple/`, `PIP_TRUSTED_HOST=${cache}`, `UV_DEFAULT_INDEX=http://${cache}:8082/simple/`,
+  `GOPROXY=http://${cache}:8083|https://proxy.golang.org|direct`,
+];
+
+const BUILD = `set -eu
+set -- build --progress=plain --frontend=dockerfile.v0 --local=context=/src/repo --local=dockerfile=/src/plan --output=type=oci,dest=/out/image.tar
+if [ -n "$PACKAGE_ARGS" ]; then
+  if wget -q -T 5 -O /dev/null "$CACHE_CHECK"; then for a in $PACKAGE_ARGS; do set -- "$@" "--opt=build-arg:$a"; done
+  else echo "The package cache does not answer. Everything comes from the internet, which takes longer."; fi
+fi
+exec buildctl-daemonless.sh "$@"`;
+
+/** The largest ready image, unpacked: what "docker images" shows. */
+export const MAX_IMAGE = 2 * 1024 ** 3;
+const TOO_LARGE = 3;
+
+// Unpacked while it arrives, and measured every second: a small download can unpack to any size.
+const FETCH = `set -eu
+mkdir -p "$HOME/.config/containers"
+printf '%s\\n' "$REGISTRIES_CONFIG" > "$HOME/.config/containers/registries.conf"
+large() { echo "The image is larger than 2 GB."; exit ${TOO_LARGE}; }
+size() { du -sb /out/image | cut -f1; }
+echo "Looking at $IMAGE"
+layers=$(skopeo inspect --no-tags --format '{{range .LayersData}}{{.Size}} {{end}}' "docker://$IMAGE")
+total=0; for s in $layers; do total=$((total + s)); done
+[ "$total" -le "$MAX_BYTES" ] || large
+mkdir /out/image
+skopeo copy --dest-decompress "docker://$IMAGE" dir:/out/image & copy=$!
+while kill -0 $copy 2>/dev/null; do [ "$(size)" -le "$MAX_BYTES" ] || { kill $copy; large; }; sleep 1; done
+wait $copy
+[ "$(size)" -le "$MAX_BYTES" ] || large
+echo "Size: $(($(size) / 1048576)) MB"`;
 
 /** Finds the Dockerfile or writes one (detector.js). Only reads student files; what it writes is run later, in the build container. */
 const DETECT = readFileSync(new URL('./detector.js', import.meta.url), 'utf8');
@@ -42,8 +88,10 @@ const DETECT = readFileSync(new URL('./detector.js', import.meta.url), 'utf8');
  * One build = one Job in the builds namespace: clone, find or write the Dockerfile, then rootless BuildKit to an image archive on scratch disk, then push.
  * RUN steps of the Dockerfile are student code, so the build container has no registry credentials (only `push` mounts them, and it starts
  * after the build ended) and no cluster token. The image is deployed by the digest reported by the push.
+ * A ready image takes the same way without the build: fetched and measured in the sandbox, which reaches no private address, then pushed. So the node
+ * downloads only from our own registry, and the app keeps the same image when the public one changes or disappears.
  */
-export function buildJob(b: BuildSettings, reg: RegistrySettings, build: Pick<Build, 'id' | 'rental_id' | 'git_url' | 'git_ref' | 'root_dir'>): KubeObject {
+export function buildJob(b: BuildSettings, reg: RegistrySettings, build: Pick<Build, 'id' | 'rental_id' | 'git_url' | 'git_ref' | 'root_dir'> & { source_image?: string | null }): KubeObject {
   const labels = { [LABEL.managedBy]: MANAGER, [LABEL.rental]: build.rental_id, [BUILD_LABEL]: build.id, [LABEL.component]: 'build' };
   const small = { requests: { cpu: '100m', memory: '128Mi' }, limits: { cpu: '1', memory: '512Mi', 'ephemeral-storage': `${b.diskGib}Gi` } };
   const locked = { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] }, seccompProfile: { type: 'RuntimeDefault' } };
@@ -63,7 +111,18 @@ export function buildJob(b: BuildSettings, reg: RegistrySettings, build: Pick<Bu
           automountServiceAccountToken: false,
           enableServiceLinks: false,
           securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000 },
-          initContainers: [
+          initContainers: build.source_image ? [
+            networkGate(b.gateImage),
+            {
+              name: 'fetch',
+              image: b.skopeoImage,
+              command: ['sh', '-c', FETCH],
+              env: [{ name: 'IMAGE', value: build.source_image }, { name: 'REGISTRIES_CONFIG', value: registriesConfig(b) }, { name: 'MAX_BYTES', value: String(MAX_IMAGE) }, { name: 'HOME', value: '/tmp' }],
+              resources: small,
+              securityContext: locked,
+              volumeMounts: [{ name: 'out', mountPath: '/out' }, { name: 'tmp', mountPath: '/tmp' }],
+            },
+          ] : [
             networkGate(b.gateImage),
             {
               name: 'clone',
@@ -73,7 +132,7 @@ export function buildJob(b: BuildSettings, reg: RegistrySettings, build: Pick<Bu
                 { name: 'GIT_URL', value: build.git_url },
                 { name: 'GIT_REF', value: build.git_ref ?? 'HEAD' },
                 { name: 'ROOT_DIR', value: build.root_dir ?? '' },
-                { name: 'MIRROR', value: b.dockerHubMirror },
+                { name: 'BUILDKIT_CONFIG', value: buildkitConfig(b) },
                 { name: 'GIT_TERMINAL_PROMPT', value: '0' },
                 { name: 'GIT_ALLOW_PROTOCOL', value: 'https' },
                 { name: 'HOME', value: '/tmp' },
@@ -94,9 +153,12 @@ export function buildJob(b: BuildSettings, reg: RegistrySettings, build: Pick<Bu
             {
               name: 'build',
               image: b.buildkitImage,
-              command: ['buildctl-daemonless.sh'],
-              args: ['build', '--progress=plain', '--frontend=dockerfile.v0', '--local=context=/src/repo', '--local=dockerfile=/src/plan', '--output=type=oci,dest=/out/image.tar'],
-              env: [{ name: 'BUILDKITD_FLAGS', value: '--oci-worker-no-process-sandbox --config=/src/plan/buildkitd.toml' }],
+              command: ['sh', '-c', BUILD],
+              env: [
+                { name: 'BUILDKITD_FLAGS', value: '--oci-worker-no-process-sandbox --config=/src/plan/buildkitd.toml' },
+                { name: 'PACKAGE_ARGS', value: b.cacheHost ? packageArgs(b.cacheHost).join(' ') : '' },
+                { name: 'CACHE_CHECK', value: b.cacheHost ? `http://${b.cacheHost}:8080/healthz` : '' },
+              ],
               resources: {
                 requests: { cpu: `${Math.round(b.cpuMillicores / 4)}m`, memory: `${Math.round(b.memoryMib / 2)}Mi` },
                 limits: { cpu: `${b.cpuMillicores}m`, memory: `${b.memoryMib}Mi`, 'ephemeral-storage': `${b.diskGib}Gi` },
@@ -118,7 +180,7 @@ export function buildJob(b: BuildSettings, reg: RegistrySettings, build: Pick<Bu
             command: ['skopeo'],
             args: [
               'copy', '--tmpdir=/tmp', '--authfile=/auth/config.json', ...(reg.insecure ? ['--dest-tls-verify=false'] : []), '--digestfile=/dev/termination-log',
-              'oci-archive:/out/image.tar', `docker://${reg.pushHost}/${repository(build.rental_id)}:${build.id}`,
+              build.source_image ? 'dir:/out/image' : 'oci-archive:/out/image.tar', `docker://${reg.pushHost}/${repository(build.rental_id)}:${build.id}`,
             ],
             env: [{ name: 'HOME', value: '/tmp' }],
             resources: small,
@@ -167,7 +229,7 @@ export class Builds {
     const pod = await this.pod(id);
     if (!pod) return '';
     let out = '';
-    for (const c of ['clone', 'detect', 'build', 'push']) {
+    for (const c of ['clone', 'detect', 'fetch', 'build', 'push']) {
       const text = await this.kube.text(`${pathFor('v1', 'Pod', this.b.namespace, pod.metadata.name)}/log?container=${c}&tailLines=5000&limitBytes=${LOG_LIMIT}`);
       if (text) out += `--- ${c}\n${text.trimEnd()}\n`;
     }
@@ -223,14 +285,23 @@ export class Builds {
       const image = `${this.reg.pullHost}/${repository(build.rental_id)}@${digest}`;
       await rentals.deployBuild(build, { image, commit: COMMIT.test(commit) ? commit : undefined, log });
     } else {
-      await this.store.finishBuild(build.id, { state: 'failed', message: failure(ended.reason, pod, done), log });
+      await this.store.finishBuild(build.id, { state: 'failed', message: failure(ended.reason, pod, done, !!build.source_image), log });
     }
     await this.removeJob(build.id);
     return true;
   }
 }
 
-function failure(reason: string | undefined, pod: PodObj | undefined, done: (name: string) => Terminated | undefined): string {
+function failure(reason: string | undefined, pod: PodObj | undefined, done: (name: string) => Terminated | undefined, ready: boolean): string {
+  // Nothing of the student's has run yet: the machine is too busy, or its network rules do not work.
+  if (done('network-gate')?.exitCode) return 'The build could not start. Deploy again to retry.';
+  if (ready) {
+    const fetched = done('fetch');
+    if (pod?.status?.reason === 'Evicted' || fetched?.exitCode === TOO_LARGE) return 'The image is larger than 2 GB, which is the limit. Use a smaller variant, for example one that ends in "-slim" or "-alpine".';
+    if (reason === 'DeadlineExceeded') return 'The image took too long to download and was stopped. Try again, or use a smaller one.';
+    if (fetched && fetched.exitCode !== 0) return 'The image could not be downloaded. Check its address and version, that it is public, and that it exists for linux/amd64.';
+    return 'The image could not be stored. Deploy again to retry.';
+  }
   if (reason === 'DeadlineExceeded') return 'The build took too long and was stopped.';
   if (pod?.status?.reason === 'Evicted') return 'The build used too much disk space.';
   const clone = done('clone');

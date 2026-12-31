@@ -120,14 +120,22 @@ export function buildApp(deps: Deps): FastifyInstance {
   return app;
 }
 
-/** The upload listener: export pods, which run in student namespaces, can reach this port and nothing else of the backend. */
-export function buildUploadApp(logLevel: string, receive: (id: string, token: string, body: Readable) => Promise<boolean>): FastifyInstance {
+/** The upload listener for last copies, in both directions: export and restore pods, which run in student namespaces, can reach this port and nothing else of the backend. */
+export function buildUploadApp(logLevel: string, receive: (id: string, token: string, body: Readable) => Promise<boolean>, send: (id: string, token: string) => Promise<{ body: Readable; bytes: number } | undefined>): FastifyInstance {
   const app = Fastify({ logger: { level: logLevel, base: { service: SERVICE, listener: 'upload' }, redact: ['req.headers.authorization'] }, bodyLimit: Number.MAX_SAFE_INTEGER });
   app.removeAllContentTypeParsers();
   app.addContentTypeParser('*', (_req, payload, done) => done(null, payload));
+  const tokenOf = (req: { params: { id: string }; headers: { authorization?: string } }): string | undefined =>
+    (/^[0-9a-f-]{36}$/.test(req.params.id) ? /^Bearer ([0-9a-f]{64})$/.exec(req.headers.authorization ?? '')?.[1] : undefined);
+  app.get<{ Params: { id: string } }>('/restores/:id', async (req, reply) => {
+    const token = tokenOf(req);
+    const copy = token && (await send(req.params.id, token));
+    if (!copy) return reply.status(401).send();
+    return reply.header('content-length', copy.bytes).type('application/zstd').send(copy.body);
+  });
   app.put<{ Params: { id: string }; Body: Readable }>('/exports/:id', async (req, reply) => {
-    const token = /^Bearer ([0-9a-f]{64})$/.exec(req.headers.authorization ?? '')?.[1];
-    if (!token || !/^[0-9a-f-]{36}$/.test(req.params.id) || !req.body) return reply.status(401).send();
+    const token = tokenOf(req);
+    if (!token || !req.body) return reply.status(401).send();
     return reply.status((await receive(req.params.id, token, req.body)) ? 204 : 401).send();
   });
   return app;

@@ -1,9 +1,12 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { type JWTVerifyGetKey, jwtVerify } from 'jose';
 import { Counter } from 'prom-client';
+import type { Capacity } from './capacity.js';
 import { InvalidInput, UUID, parseEnvPatch, parsePutBody } from './model.js';
 import { Conflict, EXPOSURE_LOCKED, NotFound, TooMany, type Rentals } from './rentals.js';
 import type { Build, Export, Store } from './store.js';
+import type { RentalRecord } from './template.js';
+import type { LiveUsage } from './usage.js';
 
 export const SCOPE = 'rental:backend';
 
@@ -12,6 +15,8 @@ export interface ApiDeps {
   store: Store;
   exportsBucket?: string | undefined;
   publicExposure?: boolean;
+  capacity: () => Promise<Capacity>;
+  usageNow: (r: RentalRecord) => Promise<LiveUsage>;
   maxProcesses: number;
   keys: JWTVerifyGetKey;
   issuer: string;
@@ -74,7 +79,7 @@ export async function registerRentalApi(app: FastifyInstance, d: ApiDeps): Promi
       if (e instanceof InvalidInput) return problem(reply, req, 400, 'invalid_request', e.message);
       throw e;
     }
-    const out = await run('put', req, reply, () => d.rentals.put(req.params.id, body.ownerSub, body.plan, body.spec, body.env), body.ownerSub);
+    const out = await run('put', req, reply, () => d.rentals.put(req.params.id, body.ownerSub, body.plan, body.spec, body.env, body.restoreFrom), body.ownerSub);
     return reply.sent ? out : reply.status(202).send(out);
   });
 
@@ -99,6 +104,10 @@ export async function registerRentalApi(app: FastifyInstance, d: ApiDeps): Promi
 
   app.get('/v1/capabilities', async () => ({ public_exposure: !!d.publicExposure, reason: d.publicExposure ? null : EXPOSURE_LOCKED }));
 
+  app.get('/v1/capacity', () => d.capacity());
+
+  app.get<P>('/v1/rentals/:id/usage', (req, reply) => run('usage_now', req, reply, async () => d.usageNow(await d.rentals.record(req.params.id))));
+
   app.post<P>('/v1/rentals/:id/restart', async (req, reply) => {
     const out = await run('restart', req, reply, () => d.rentals.restart(req.params.id));
     return reply.sent ? out : reply.status(202).send(out);
@@ -121,8 +130,8 @@ export async function registerRentalApi(app: FastifyInstance, d: ApiDeps): Promi
     return reply.sent ? out : reply.type('text/plain; charset=utf-8').send(out);
   });
 
-  const buildView = ({ id, git_url, git_ref, root_dir, stack, state, message, commit_sha, started_at, finished_at, created_at }: Build) =>
-    ({ id, git_url, git_ref, root_dir, stack, state, message, commit_sha, started_at, finished_at, created_at });
+  const buildView = ({ id, git_url, git_ref, root_dir, source_image, stack, state, message, commit_sha, started_at, finished_at, created_at }: Build) =>
+    ({ id, git_url: git_url || null, git_ref, root_dir, image: source_image, stack, state, message, commit_sha, started_at, finished_at, created_at });
 
   app.get<P>('/v1/rentals/:id/builds', (req, reply) => run('builds', req, reply, async () => ({ items: (await d.rentals.listBuilds(req.params.id)).map(buildView) })));
 

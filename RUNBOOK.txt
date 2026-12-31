@@ -9,6 +9,7 @@ No user interface. Only rental-service calls it. How it works inside: README.md.
   hosting-databases   PostgreSQL for the students' apps
   hosting-registry    Zot: the images built from students' code
   hosting-builds      one short job per build
+  hosting-cache       base images and packages for builds, at most 16 GB. May be emptied at any time
   hosting-storage     makes volumes with an enforced size on the second disk (/srv/volumes)
   rental-<id>         one per student app
   kube-system         Traefik (ports 80 and 443: the student sites), DNS
@@ -44,7 +45,7 @@ START FROM NOTHING
   Then, with others:
   8  rental-service gets /etc/crisper/hosting/tls/tls.crt (a certificate, no secret) as NODE_EXTRA_CA_CERTS and BACKEND_HOSTING_URL=https://<API_HOST>:30443
   9  Broker, when its user exists:  sudo /srv/apps/hosting/deploy/set-secret.sh AMQP_URL
-     Last copies: a bucket "exports"; one key that may only WRITE to it, for us; one that may only READ it, for rental-service. S3_ENDPOINT in the settings, set-secret.sh for
+     Last copies: a bucket "exports"; best for us alone. One key that may WRITE and READ it, for us (READ: a new app can start with an old copy); one that may only READ it, for rental-service. S3_ENDPOINT in the settings, set-secret.sh for
      S3_ACCESS_KEY and S3_SECRET_KEY, release.sh. The VM must reach the store, the students' apps must not (a private address is closed for them anyway).
   10 The real certificate for *.<domain>: put it in place of /etc/crisper/hosting/tls/sites.crt and sites.key, then step 6 again
   11 The isolation suite on this machine:  sudo /srv/apps/hosting/deploy/test-isolation.sh       Without a pass no student gets in and BUILDS_ENABLED stays 0.
@@ -56,6 +57,7 @@ START FROM NOTHING
   Back to the old version  release.sh <old commit> <new commit>. The database needs nothing: migrations only add.
   A changed setting        edit settings.env, then release.sh <running commit> none
   Log of the backend       sudo k3s kubectl logs -n hosting-system deployment/hosting-backend --tail=100
+  Empty the build cache    sudo k3s kubectl delete -n hosting-cache deployment/cache pvc/cache, then release.sh <running commit> none
   Security updates         apt upgrade as usual, then reboot. Everything comes back by itself in about 2 minutes. k3s and gVisor: versions at the top of deploy/node/install.sh, run it again.
 
 === EMERGENCY
@@ -71,6 +73,7 @@ START FROM NOTHING
   its database             over the size: read-only. Over twice the size: no login until something is deleted (an export still works)
   last copy of an app      at most 2 GB compressed, else it fails and says so; from 1.5 GB on the volume the app's message warns
   memory of the machine    a new or waking app waits: "The server is full right now"      apps: MAX_APPS (50, or 400 when idle sites sleep)
+  ready image              at most 2 GB unpacked, else it is refused and says so
   builds                   2 at a time, the rest wait; 20 a day per app, then 429; 15 minutes, 2 GiB of memory, 8 GiB of disk each
 
 === SECRETS (names; none is ever in git, a chat or a log)
@@ -106,6 +109,6 @@ START FROM NOTHING
 === NEEDS
   Internet, for the machine and the builds: github.com, objects.githubusercontent.com, release-assets.githubusercontent.com, storage.googleapis.com, deb.debian.org,
     security.debian.org, registry-1.docker.io, auth.docker.io, production.cloudflare.docker.com, mirror.gcr.io, quay.io and its cdn, ghcr.io, pkg-containers.githubusercontent.com,
-    registry.npmjs.org, dl-cdn.alpinelinux.org. Builds and student apps go wherever the student's code goes (80 and 443 through the host).
+    registry.npmjs.org, pypi.org, files.pythonhosted.org, proxy.golang.org, dl-cdn.alpinelinux.org. Builds and student apps go wherever the student's code goes (80 and 443 through the host).
   Inside: the keys of the sign-in (OIDC_JWKS_URI), the RabbitMQ broker and the S3 object store, when you use them.
   Size: see MEASURED in README.md.

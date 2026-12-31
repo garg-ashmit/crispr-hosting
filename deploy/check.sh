@@ -5,10 +5,10 @@ BAD=0; bad() { echo "PROBLEM: $*"; BAD=1; }
 curl -fsS -m 5 --cacert "$DIR/tls/tls.crt" "https://$(node_ip):30443/readyz" >/dev/null 2>&1 || bad "the API does not answer"
 KEYS=$(value OIDC_JWKS_URI); KEYS=${KEYS:-$(value OIDC_ISSUER)/jwks}
 curl -fsS -m 5 "$KEYS" 2>/dev/null | python3 -Ic 'import json,sys; sys.exit(not json.load(sys.stdin)["keys"])' 2>/dev/null || bad "no keys of the sign-in at OIDC_JWKS_URI ($KEYS): calls of the core are refused"
-for d in hosting-system/hosting-backend $OWN_DB $STUDENT_DB hosting-registry/zot hosting-storage/volumes kube-system/traefik kube-system/coredns; do rollout "$d" 5s 2>/dev/null || bad "$d is not running"; done
+for d in hosting-system/hosting-backend $OWN_DB $STUDENT_DB hosting-registry/zot hosting-cache/cache hosting-storage/volumes kube-system/traefik kube-system/coredns; do rollout "$d" 5s 2>/dev/null || bad "$d is not running"; done
 
 # Every process of our own services: not root, no rights, no new rights, a system call filter, limits, read-only.
-for ns in hosting-system hosting-databases hosting-registry; do
+for ns in hosting-system hosting-databases hosting-registry hosting-cache; do
   for id in $(k3s crictl ps -q --label "io.kubernetes.pod.namespace=$ns"); do
     while IFS=$'\t' read -r k v; do
       case $k in name) N="$ns/$v";; pid) P=$v;; ro) [ "$v" = True ] || bad "$N can write to its image";; mem|cpu) [ "$v" -gt 0 ] || bad "$N has no $k limit";; esac

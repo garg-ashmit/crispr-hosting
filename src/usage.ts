@@ -3,11 +3,12 @@ import { Agent, fetch } from 'undici';
 import type { KubeSettings, TemplateSettings, UsageSettings } from './config.js';
 import { type HttpKube, type Kube, type KubeObject, pathFor } from './kube/client.js';
 import type { Reading } from './store.js';
-import { type RentalRecord, LABEL, NAME, namespaceName } from './template.js';
+import { type RentalRecord, LABEL, NAME, namespaceName, shouldRun } from './template.js';
 
 export interface PodStats {
   podRef: { name: string; namespace: string; uid: string };
-  cpu?: { usageCoreNanoSeconds?: number };
+  /** usageNanoCores: right now, averaged by the kubelet over some seconds. */
+  cpu?: { usageCoreNanoSeconds?: number; usageNanoCores?: number };
   memory?: { workingSetBytes?: number };
   volume?: { usedBytes?: number; pvcRef?: { name: string } }[];
   network?: { txBytes?: number; interfaces?: { name: string; txBytes?: number }[] };
@@ -62,4 +63,18 @@ export async function readUsage(kube: Kube, stats: StatsSource, t: TemplateSetti
       })),
     };
   }));
+}
+
+/** Both null: the app does not run, or it started a moment ago and there are no numbers yet. */
+export interface LiveUsage { state: 'running' | 'paused'; cpu_percent: number | null; memory_percent: number | null }
+
+/** What the app uses now, in percent of its plan. The numbers are those of the whole pod, so the sandbox around the app counts too. */
+export function liveUsage(t: TemplateSettings, r: RentalRecord, stats: PodStats[]): LiveUsage {
+  if (!shouldRun(r)) return { state: 'paused', cpu_percent: null, memory_percent: null };
+  const pods = stats.filter((p) => p.podRef.namespace === namespaceName(t, r.rental_id) && p.podRef.name.startsWith(`${NAME.app}-`));
+  const percent = (of: (p: PodStats) => number | undefined, plan: number): number | null => {
+    const known = pods.map(of).filter((x) => x !== undefined);
+    return known.length ? Math.min(100, Math.round((known.reduce((a, b) => a + b, 0) / plan) * 100)) : null;
+  };
+  return { state: 'running', cpu_percent: percent((p) => p.cpu?.usageNanoCores, r.plan.cpu_millicores * 1e6), memory_percent: percent((p) => p.memory?.workingSetBytes, r.plan.memory_mib * 1024 ** 2) };
 }

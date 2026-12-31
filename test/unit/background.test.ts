@@ -1,12 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import { Readable } from 'node:stream';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { parseVisits } from '../../src/activity.js';
+import { parseConnections, parseVisits, traefikVisits } from '../../src/activity.js';
 import { buildUploadApp } from '../../src/app.js';
 import { Builds, buildJob } from '../../src/builds.js';
 import { loadConfig } from '../../src/config.js';
@@ -17,12 +17,13 @@ import { migrate } from '../../src/migrate.js';
 import { outboxStats, relayOnce } from '../../src/outbox.js';
 import { Registry } from '../../src/registry.js';
 import { Rentals } from '../../src/rentals.js';
+import { Restores } from '../../src/restores.js';
 import type { Reading, Store } from '../../src/store.js';
 import { StudentDb } from '../../src/student-db.js';
 import { readUsage } from '../../src/usage.js';
 import { buildWaker } from '../../src/waker.js';
 import { FakeKube } from './fake-kube.js';
-import { PG_URL, freshStore, plan, record, settings } from './helpers.js';
+import { PG_URL, direct, freshStore, plan, record, settings } from './helpers.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const cfg = loadConfig({
@@ -38,34 +39,39 @@ let drop: () => Promise<void>;
 let kube: FakeKube;
 let objects: ObjectStore & { data: Map<string, string> };
 let exports_: Exports;
+let restores: Restores;
 let rentals: Rentals;
 let controller: Controller;
 let readings: Reading[];
 let warnings: object[];
 let clock: Date;
 let visits: Map<string, number>;
+let open: Set<string>;
 
 beforeAll(async () => { ({ store, drop } = await freshStore()); });
 afterAll(() => drop());
 beforeEach(async () => {
-  await store.pool.query('TRUNCATE rental_states, tombstones, outbox, builds, exports, usage_counters, usage_samples');
+  await store.pool.query('TRUNCATE rental_states, tombstones, outbox, builds, exports, restores, usage_counters, usage_samples');
   kube = new FakeKube();
   const data = new Map<string, string>();
   objects = {
     data,
     put: async (key, body) => { let s = ''; for await (const c of body) s += c; data.set(key, s); },
+    get: async (key) => Readable.from([data.get(key)!]),
     delete: async (key) => void data.delete(key),
   };
   exports_ = new Exports(kube, store, settings, cfg.exports!, objects, 'test');
   const builds = new Builds(kube, store, cfg.build!, cfg.registry!);
   clock = new Date();
-  rentals = new Rentals(kube, settings, store, { builds, exports: exports_ }, () => clock);
+  restores = new Restores(kube, store, settings, cfg.exports!, objects);
+  rentals = new Rentals(kube, settings, store, { builds, exports: exports_, restores }, () => clock, direct);
   visits = new Map();
+  open = new Set();
   readings = [];
   warnings = [];
   controller = new Controller({
-    store, rentals, builds, exports: exports_, readUsage: async () => readings, idleSleep: { minutes: 30, visits: async () => visits }, usage: { ...cfg.usage, abuseHours: 1 }, outboxRetentionDays: 14,
-    log: { info: () => undefined, warn: (o) => warnings.push(o), error: (o) => { if ('export_id' in o) return; throw Object.assign(new Error('controller error'), { cause: o }); } },
+    store, rentals, builds, exports: exports_, restores, readUsage: async () => readings, idleSleep: { minutes: 30, visits: async () => ({ requests: visits, open }) }, usage: { ...cfg.usage, abuseHours: 1 }, outboxRetentionDays: 14,
+    log: { info: () => undefined, warn: (o) => warnings.push(o), error: (o) => { if ('export_id' in o || ('part' in o && o.part === 'restores')) return; throw Object.assign(new Error('controller error'), { cause: o }); } },
   });
 });
 
@@ -104,12 +110,12 @@ describe('events', () => {
 });
 
 describe('builds', () => {
-  const finishJob = async (buildId: string, type: 'Complete' | 'Failed', statuses: { clone?: object; detect?: object; build?: object; push?: object }, reason?: string) => {
+  const finishJob = async (buildId: string, type: 'Complete' | 'Failed', statuses: { gate?: object; clone?: object; detect?: object; build?: object; push?: object }, reason?: string) => {
     (kube.find('Job', 'hosting-builds', `build-${buildId}`) as any).status = { conditions: [{ type, status: 'True', reason }] };
     const st = (name: string, terminated?: object) => ({ name, state: terminated ? { terminated } : { waiting: {} } });
     await kube.create({
       apiVersion: 'v1', kind: 'Pod', metadata: { name: `p-${buildId}`, namespace: 'hosting-builds', labels: { 'crisper.homes/build-id': buildId } },
-      status: { initContainerStatuses: [st('clone', statuses.clone), st('detect', statuses.detect), st('build', statuses.build)], containerStatuses: [st('push', statuses.push)] },
+      status: { initContainerStatuses: [st('network-gate', statuses.gate), st('clone', statuses.clone), st('detect', statuses.detect), st('build', statuses.build)], containerStatuses: [st('push', statuses.push)] },
     });
   };
   const start = async (app = 'built') => {
@@ -134,6 +140,78 @@ describe('builds', () => {
     expect((await rentals.get(id)).message).toBe('The app is starting.');
   });
 
+  describe('a ready image', () => {
+    const IMAGE = 'docker.io/name/app:1.0';
+    const fetchJob = async (buildId: string, type: 'Complete' | 'Failed', fetch: object | undefined, more: { push?: object; reason?: string; pod?: string } = {}) => {
+      (kube.find('Job', 'hosting-builds', `build-${buildId}`) as any).status = { conditions: [{ type, status: 'True', reason: more.reason }] };
+      await kube.create({
+        apiVersion: 'v1', kind: 'Pod', metadata: { name: `p-${buildId}`, namespace: 'hosting-builds', labels: { 'crisper.homes/build-id': buildId } },
+        status: { reason: more.pod, initContainerStatuses: [{ name: 'fetch', state: fetch ? { terminated: fetch } : {} }], containerStatuses: [{ name: 'push', state: more.push ? { terminated: more.push } : {} }] },
+      });
+    };
+    const ready = async (app: string) => {
+      const strict = new Rentals(kube, settings, store, { builds: new Builds(kube, store, cfg.build!, cfg.registry!) });
+      const id = randomUUID();
+      await strict.put(id, randomUUID(), plan(), { app, image: IMAGE }, undefined);
+      const waiting = await strict.get(id);
+      await controller.tick();
+      return { id, strict, waiting, build: (await store.latestBuild(id))! };
+    };
+
+    it('is copied into our registry in the sandbox and runs from there, never from its own address', async () => {
+      const { id, strict, waiting, build } = await ready('ready-image');
+      expect(waiting).toMatchObject({ state: 'pending', message: 'The image is being fetched.' });
+      expect(build).toMatchObject({ state: 'running', source_image: IMAGE, git_url: '', stack: 'image' });
+      const pod = (kube.find('Job', 'hosting-builds', `build-${build.id}`)!.spec as any).template.spec;
+      expect(pod.initContainers.map((c: any) => c.name)).toEqual(['network-gate', 'fetch']);
+      expect(pod.initContainers[1].volumeMounts.map((m: any) => m.name)).not.toContain('auth');
+      expect(pod.runtimeClassName).toBe('gvisor');
+      await fetchJob(build.id, 'Complete', { exitCode: 0 }, { push: { exitCode: 0, message: DIGEST } });
+      await controller.tick();
+      expect((kube.find('Deployment', `rental-${id}`, 'app')!.spec as any).template.spec.containers[0].image).toBe(`registry.hosting.internal/rentals/${id}@${DIGEST}`);
+      const owner = (await strict.record(id)).owner_sub;
+      await strict.put(id, owner, plan(), { app: 'ready-image', image: IMAGE }, undefined);
+      expect(await store.builds(id)).toHaveLength(1); // the same again: nothing to fetch
+      expect((await strict.rebuild(id)).source_image).toBe(IMAGE);
+      await strict.put(id, owner, plan(), { app: 'ready-image', git_url: GIT }, undefined);
+      expect(await store.latestBuild(id)).toMatchObject({ source_image: null, git_url: GIT });
+    });
+
+    it.each([
+      ['larger than 2 GB', { exitCode: 3 }, {}, /larger than 2 GB/],
+      ['growing past the disk of the job', undefined, { pod: 'Evicted' }, /larger than 2 GB/],
+      ['unknown or private', { exitCode: 1 }, {}, /could not be downloaded.*public/],
+      ['too slow', undefined, { reason: 'DeadlineExceeded' }, /too long/],
+      ['not storable', { exitCode: 0 }, {}, /could not be stored/],
+    ])('%s is said in plain words', async (_n, fetch, more, message) => {
+      const { id, strict, build } = await ready('bad-image');
+      await fetchJob(build.id, 'Failed', fetch, more);
+      await controller.tick();
+      expect(await strict.get(id)).toMatchObject({ state: 'failed', message: expect.stringMatching(message) });
+      expect((await strict.get(id)).message).not.toMatch(/The build failed/);
+    });
+
+    it('that needs administrator rights is told apart from any other crash', async () => {
+      const crash = async (app: string, spec: object, log: string) => {
+        const id = randomUUID();
+        await rentals.put(id, randomUUID(), plan(), { app, ...spec }, undefined);
+        const ns = kube.find('Namespace', undefined, `rental-${id}`)!;
+        const r = JSON.parse(ns.metadata.annotations!['crisper.homes/record']!);
+        ns.metadata.annotations!['crisper.homes/record'] = JSON.stringify({ ...r, built_image: 'x' });
+        await kube.create({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'app-1', namespace: `rental-${id}`, labels: { 'crisper.homes/component': 'app' } }, status: { containerStatuses: [{ state: { waiting: { reason: 'CrashLoopBackOff' } } }] } });
+        kube.logs = [['container=app', log]];
+        const v = await rentals.get(id);
+        expect(v.state).toBe('failed');
+        return v.message;
+      };
+      expect(await crash('root-image', { image: IMAGE }, 'nginx: [emerg] bind() to 0.0.0.0:80 failed (13: Permission denied)')).toMatch(/This image needs administrator rights/);
+      expect(await crash('ro-image', { image: IMAGE }, 'mkdir() "/var/cache/nginx" failed (30: Read-only file system)')).toMatch(/This image needs administrator rights/);
+      expect(await crash('ro-code', { git_url: GIT }, "Error: EROFS: read-only file system, open '/app/x'")).toMatch(/Only \/data and \/tmp/);
+      expect(await crash('plain-crash', { image: IMAGE }, 'TypeError: x is undefined')).toMatch(/keeps crashing/);
+      expect(await crash('db-rights', { git_url: GIT }, 'ERROR: permission denied for table users')).toMatch(/keeps crashing/);
+    });
+  });
+
   it('are refused until they are switched on', async () => {
     const closed = loadConfig({ OIDC_ISSUER: 'http://x', DATABASE_URL: 'x', REGISTRY_PUSH_HOST: 'z', REGISTRY_USERNAME: 'u', REGISTRY_PASSWORD: 'p' });
     expect(closed.build).toBeUndefined();
@@ -142,7 +220,7 @@ describe('builds', () => {
 
   it('old records go after 90 days, but not the one that is deployed', async () => {
     const { id } = await start('old');
-    await store.queueBuild(id, GIT, 'v2');
+    await store.queueBuild(id, { git_url: GIT, git_ref: 'v2' });
     await store.pool.query("UPDATE builds SET state = 'succeeded', finished_at = now() - interval '100 days'");
     await store.purge({ outboxDays: 14, usageDays: 90 });
     expect((await store.builds(id)).map((b) => b.git_ref)).toEqual(['v2']);
@@ -155,6 +233,7 @@ describe('builds', () => {
     ['build error', { clone: { exitCode: 0 }, build: { exitCode: 1 } }, undefined, /did not build/],
     ['out of memory', { clone: { exitCode: 0 }, build: { exitCode: 137, reason: 'OOMKilled' } }, undefined, /memory/],
     ['timeout', {}, 'DeadlineExceeded', /too long/],
+    ['a machine where the network rules do not work', { gate: { exitCode: 1 } }, undefined, /could not start/],
     ['a forged digest', { clone: { exitCode: 0 }, build: { exitCode: 0 }, push: { exitCode: 0, message: 'evil/image:1' } }, 'forged', /could not be stored/],
   ])('reports %s in plain words', async (_n, statuses, reason, message) => {
     const { id, build } = await start();
@@ -187,9 +266,6 @@ describe('builds', () => {
     await controller.tick();
     expect((await rentals.get(id)).state).toBe('pending'); // still the first image, not "failed"
     expect((kube.find('Deployment', `rental-${id}`, 'app')!.spec as any).template.spec.containers[0].image).toContain(DIGEST);
-    const image = randomUUID();
-    await rentals.put(image, randomUUID(), plan(), { app: 'ready-image', image: 'x/y:1' }, undefined);
-    await expect(rentals.rebuild(image)).rejects.toThrow(/not built from a repository/);
   });
 
   it('at most 20 a day for one app, however they are asked for', async () => {
@@ -215,6 +291,18 @@ describe('builds', () => {
     expect(latest.id).not.toBe(build.id);
   });
 
+  it('uses the cache for images and packages when there is one, and the internet when not', () => {
+    const steps = (over: object, source: object) => (buildJob({ ...cfg.build!, ...over }, cfg.registry!, { id: randomUUID(), rental_id: randomUUID(), git_url: GIT, git_ref: null, root_dir: null, ...source }).spec as any).template.spec.initContainers;
+    const env = (all: any[], step: string, name: string) => all.find((c) => c.name === step).env.find((e: any) => e.name === name).value as string;
+    const git = steps({ cacheHost: 'cache.example.test' }, {});
+    expect(env(git, 'clone', 'BUILDKIT_CONFIG')).toBe('[registry."docker.io"]\n  mirrors = ["cache.example.test:8080", "mirror.gcr.io"]\n[registry."cache.example.test:8080"]\n  http = true');
+    expect(env(git, 'build', 'PACKAGE_ARGS').split(' ')).toContain('npm_config_registry=http://cache.example.test:8081/');
+    expect(env(steps({ cacheHost: 'cache.example.test' }, { source_image: 'docker.io/a/b:1' }), 'fetch', 'REGISTRIES_CONFIG')).toMatch(/cache\.example\.test:8080"\ninsecure = true\n[^]*mirror\.gcr\.io/);
+    const without = steps({}, {});
+    expect(env(without, 'clone', 'BUILDKIT_CONFIG')).toBe('[registry."docker.io"]\n  mirrors = ["mirror.gcr.io"]');
+    expect(env(without, 'build', 'PACKAGE_ARGS')).toBe('');
+  });
+
   it('gives student code neither registry credentials nor a cluster token', () => {
     const spec = (buildJob(cfg.build!, cfg.registry!, { id: randomUUID(), rental_id: randomUUID(), git_url: GIT, git_ref: '$(id)', root_dir: null }).spec as any).template.spec;
     const build = spec.initContainers.find((c: any) => c.name === 'build');
@@ -235,7 +323,7 @@ describe('exports', () => {
     expect((await rentals.startExport(id)).id).toBe(x.id);
     const job = kube.find('Job', `rental-${id}`, `export-${x.id}`) as any;
     const token = job.spec.template.spec.containers[0].env[0].value as string;
-    const upload = buildUploadApp('silent', (i, t, b) => exports_.receive(i, t, b, 100));
+    const upload = buildUploadApp('silent', (i, t, b) => exports_.receive(i, t, b, 100), (i, t) => restores.send(i, t));
     const send = (t: string, payload: string) => upload.inject({ method: 'PUT', url: `/exports/${x.id}`, headers: { authorization: `Bearer ${t}`, 'content-type': 'application/zstd' }, payload });
     expect((await send('0'.repeat(64), 'data')).statusCode).toBe(401);
     expect((await send(token, 'archive')).statusCode).toBe(204);
@@ -338,6 +426,98 @@ describe('exports', () => {
   });
 });
 
+describe('a new app from a last copy', () => {
+  const owner = randomUUID();
+  /** An app that ended: deleted, with its copy still there. */
+  const ended = async (app: string, content = 'archive') => {
+    const id = randomUUID();
+    await rentals.put(id, owner, plan(), { app, image: 'x/y:1' }, undefined);
+    const x = await rentals.startExport(id);
+    const job = kube.find('Job', `rental-${id}`, `export-${x.id}`) as any;
+    await exports_.receive(x.id, job.spec.template.spec.containers[0].env[0].value, Readable.from([content]));
+    job.status = { conditions: [{ type: 'Complete', status: 'True' }] };
+    await controller.tick();
+    await rentals.delete(id);
+    return x.id;
+  };
+  const jobOf = async (id: string) => kube.find('Job', `rental-${id}`, `restore-${(await store.restore(id))!.id}`) as any;
+  const replicas = (id: string) => (kube.find('Deployment', `rental-${id}`, 'app')!.spec as any).replicas;
+  const again = (id: string, from: string) => rentals.put(id, owner, plan(), { app: 'reborn', image: 'x/y:1' }, undefined, from);
+
+  it('starts only when its data is back; the copy is fetched once with a token; repeating the request changes nothing', async () => {
+    const from = await ended('reborn');
+    const id = randomUUID();
+    expect(await again(id, from)).toMatchObject({ state: 'pending', message: expect.stringMatching(/put back/) });
+    expect([replicas(id), kube.find('Ingress', `rental-${id}`, 'app')]).toEqual([0, undefined]);
+    expect(await rentals.wake('reborn')).toBe('starting');
+    await expect(rentals.startExport(id)).rejects.toMatchObject({ code: 'restoring' });
+    const job = await jobOf(id);
+    const [token, url] = job.spec.template.spec.initContainers[1].env.map((e: any) => e.value);
+    const listener = buildUploadApp('silent', async () => false, (i, t) => restores.send(i, t));
+    const get = (t: string) => listener.inject({ url: new URL(url).pathname, headers: { authorization: `Bearer ${t}` } });
+    expect((await get('0'.repeat(64))).statusCode).toBe(401);
+    expect(await get(token)).toMatchObject({ statusCode: 200, body: 'archive', headers: { 'content-length': '7' } });
+    expect((await get(token)).statusCode).toBe(401);
+    await again(id, from);
+    expect((await jobOf(id)).metadata.name).toBe(job.metadata.name);
+    await controller.tick();
+    expect(replicas(id)).toBe(0);
+    job.status = { conditions: [{ type: 'Complete', status: 'True' }] };
+    await controller.tick();
+    expect(replicas(id)).toBe(1);
+    expect((await rentals.get(id)).message).toBe('The app is starting.');
+    expect(await jobOf(id)).toBeUndefined();
+    await again(id, from); // long after: newer data must stay
+    expect([replicas(id), await jobOf(id)]).toEqual([1, undefined]);
+    expect((await rentals.record(id)).restoring).toBeUndefined();
+  });
+
+  it.each([[7, /does not fit/], [5, /has none.*database/], [6, /no storage/], [1, /could not be put back/]])('a failure (exit code %i) is explained, the app does not start with half of its data, and the same request tries again', async (exitCode, text) => {
+    const from = await ended('reborn');
+    const id = randomUUID();
+    await again(id, from);
+    const first = await jobOf(id);
+    first.status = { conditions: [{ type: 'Failed', status: 'True' }] };
+    await kube.create({ apiVersion: 'v1', kind: 'Pod', metadata: { name: 'r', namespace: `rental-${id}`, labels: { 'batch.kubernetes.io/job-name': first.metadata.name } }, status: { containerStatuses: [{ name: 'unpack', state: { terminated: { exitCode } } }] } });
+    await controller.tick();
+    expect(await rentals.get(id)).toMatchObject({ state: 'failed', message: expect.stringMatching(text) });
+    expect(await rentals.wake('reborn')).toBe('broken');
+    expect(replicas(id)).toBe(0);
+    expect(await again(id, from)).toMatchObject({ state: 'pending' });
+    expect((await jobOf(id)).metadata.name).not.toBe(first.metadata.name);
+  });
+
+  it('refuses the copy of somebody else, one that is gone, and an app that already exists; an empty copy is no obstacle', async () => {
+    const from = await ended('reborn');
+    const refused = (p: Promise<unknown>, code: string) => expect(p).rejects.toMatchObject({ code });
+    await refused(rentals.put(randomUUID(), randomUUID(), plan(), { app: 'thief', image: 'x/y:1' }, undefined, from), 'copy_unavailable');
+    expect(kube.find('ConfigMap', 'hosting-system', 'app-thief')).toBeUndefined();
+    await refused(again(randomUUID(), randomUUID()), 'copy_unavailable');
+    const old = randomUUID();
+    await rentals.put(old, owner, plan(), { app: 'reborn', image: 'x/y:1' }, undefined);
+    await refused(again(old, from), 'not_new');
+    const none = randomUUID();
+    await rentals.put(none, owner, plan({ storage_gib: 0 }), { app: 'nothing', image: 'x/y:1' }, undefined);
+    const empty = await rentals.startExport(none);
+    const id = randomUUID();
+    await rentals.put(id, owner, plan(), { app: 'fresh', image: 'x/y:1' }, undefined, empty.id);
+    expect(replicas(id)).toBe(1);
+  });
+
+  it('the copy is not deleted under a running restore', async () => {
+    const from = await ended('reborn');
+    const id = randomUUID();
+    await again(id, from);
+    await store.pool.query("UPDATE exports SET updated_at = now() - interval '8 days'");
+    await controller.tick(9e15);
+    expect(objects.data.size).toBe(1);
+    (await jobOf(id)).status = { conditions: [{ type: 'Complete', status: 'True' }] };
+    await controller.tick(9.1e15);
+    await controller.tick(9.2e15);
+    expect(objects.data.size).toBe(0);
+  });
+});
+
 describe('usage', () => {
   const r = (over: Partial<Reading> & { rentalId: string }): Reading => ({ ownerSub: randomUUID(), runningSince: new Date(Date.now() - 100_000), storageBytes: 5, pods: [{ uid: 'p1', cpuNs: 10e9, txBytes: 1000, memoryBytes: 100 }], ...over });
 
@@ -428,7 +608,7 @@ describe('student databases', () => {
   });
 
   it('is created with the rental, passed as a Secret, and removed with it', async () => {
-    const withDb = new Rentals(kube, settings, store, { studentDb: db });
+    const withDb = new Rentals(kube, settings, store, { studentDb: db }, undefined, direct);
     const id = randomUUID();
     await withDb.put(id, randomUUID(), plan({ extra: { database_mib: 50 } }), { app: 'with-db', image: 'x/y:1' }, undefined);
     const url = Buffer.from((kube.find('Secret', `rental-${id}`, 'app-db')!.data as any).DATABASE_URL, 'base64').toString();
@@ -490,6 +670,44 @@ describe('sleeping apps', () => {
     expect(route(quiet)).toBe(true);
     await controller.tick(1e12 + 33 * M);
     expect(replicas(quiet)).toBe(1); // waking counts as a visit
+  });
+
+  it('an open connection keeps an app awake without a single new request; the time starts when the last one closes', async () => {
+    const id = await start('long-game');
+    open.add(id);
+    for (let t = 1; t <= 100; t++) await controller.tick(1e12 + t * M);
+    expect(replicas(id)).toBe(1);
+    open.clear();
+    for (let t = 101; t < 131; t++) await controller.tick(1e12 + t * M);
+    expect(replicas(id)).toBe(1);
+    await controller.tick(1e12 + 131 * M);
+    expect(replicas(id)).toBe(0);
+  });
+
+  it('reads the open connections of the ingress controller, and trusts only a complete list', async () => {
+    expect(parseConnections('1500 x\n15002A0A:1F90 2\n0000000000000000FFFF000016002A0A:0050 1\n01002B0A:01BB 1\nend\n')).toEqual(new Set(['10.42.0.21', '10.42.0.22', '10.43.0.1']));
+    for (const cut of ['', '15002A0A:1F90 2\n', '<html>']) expect(() => parseConnections(cut)).toThrow(/not complete/);
+
+    const id = await start('one-socket');
+    await start('no-socket');
+    let list = '0100007F:1F90 1\nend\n';
+    const server = createServer((q, r) => r.end(q.url === '/metrics' ? '' : list)).listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const { port } = server.address() as { port: number };
+    const pod = (namespace: string, name: string, labels: Record<string, string>, podIP: string) => kube.create({ apiVersion: 'v1', kind: 'Pod', metadata: { name, namespace, labels }, spec: { containers: [{ ports: [{ name: 'metrics', containerPort: port }, { name: 'connections', containerPort: port }] }] }, status: { phase: 'Running', podIP } } as KubeObject);
+    const all = kube.list.bind(kube);
+    // The fake lists one folder; a real server lists the pods of all namespaces at this path.
+    kube.list = async (path: string, selector?: string) => (path === '/api/v1/pods' ? [...kube.objects.values()].filter((o) => o.kind === 'Pod' && o.metadata.labels?.['crisper.homes/component'] === 'app') as any : all(path, selector));
+    try {
+      await expect(traefikVisits(kube, settings)()).rejects.toThrow(/no running/);
+      await pod('kube-system', 'traefik', { 'app.kubernetes.io/name': 'traefik' }, '127.0.0.1');
+      await pod(`rental-${id}`, 'app-1', { 'crisper.homes/component': 'app', 'crisper.homes/rental-id': id, 'app.kubernetes.io/managed-by': 'hosting-backend' }, '127.0.0.1');
+      expect((await traefikVisits(kube, settings)()).open).toEqual(new Set([id]));
+      list = '0100007F:1F90 1\n';
+      await expect(traefikVisits(kube, settings)()).rejects.toThrow(/not complete/);
+    } finally {
+      server.close();
+    }
   });
 
   it('a woken app that crashes shows its error instead of waking for ever', async () => {
@@ -576,6 +794,10 @@ describe('sleeping apps', () => {
     try {
       const w = await get('Sleepy.apps.example.test:443');
       expect(w).toMatchObject({ status: 503, body: expect.stringMatching(/http-equiv="refresh".*waking up/), headers: { 'retry-after': '2', 'cache-control': 'no-store' } });
+      const upgrade = await new Promise<{ status: number; headers: any }>((resolve, reject) => {
+        request({ port, host: '127.0.0.1', path: '/echo', headers: { host: 'sleepy.apps.example.test', connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'eA==' } }, (res) => { res.resume(); resolve({ status: res.statusCode!, headers: res.headers }); }).on('error', reject).end();
+      });
+      expect(upgrade).toMatchObject({ status: 503, headers: { 'retry-after': '2' } }); // a WebSocket wakes it too
       expect((await get('sleepy.apps.example.test', '*/*')).body).toMatch(/^This site is waking up/);
       expect(w.body).toContain('#1FAE98');
       expect(w.body).not.toMatch(/src=|href=|url\(|https?:/); // nothing from outside
@@ -594,7 +816,7 @@ describe('sleeping apps', () => {
 });
 
 it('refuses new apps when the server is full, and never an existing one', async () => {
-  const small = new Rentals(kube, settings, store, {}, undefined, { buildsPerDay: 20, maxApps: 1 });
+  const small = new Rentals(kube, settings, store, {}, undefined, { ...direct, maxApps: 1 });
   const [id, owner] = [randomUUID(), randomUUID()];
   await small.put(id, owner, plan(), { app: 'first', image: 'x/y:1' }, undefined);
   await small.put(id, owner, plan(), { app: 'first', image: 'x/y:2' }, undefined);

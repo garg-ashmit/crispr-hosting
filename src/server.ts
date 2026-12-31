@@ -6,6 +6,7 @@ import { traefikVisits } from './activity.js';
 import { registerRentalApi } from './api.js';
 import { buildApp, buildUploadApp, keysReadable } from './app.js';
 import { Builds } from './builds.js';
+import { readCapacity, shared } from './capacity.js';
 import { loadConfig } from './config.js';
 import { Controller } from './controller.js';
 import { Exports, S3Store } from './exports.js';
@@ -13,10 +14,11 @@ import { HttpKube } from './kube/client.js';
 import { AmqpPublisher, relayOnce } from './outbox.js';
 import { Registry } from './registry.js';
 import { Rentals } from './rentals.js';
+import { Restores } from './restores.js';
 import { Store } from './store.js';
 import { StudentDb } from './student-db.js';
 import type { RentalRecord } from './template.js';
-import { kubeletStats, readUsage } from './usage.js';
+import { kubeletStats, liveUsage, readUsage } from './usage.js';
 import { buildWaker } from './waker.js';
 
 const cfg = loadConfig();
@@ -28,8 +30,12 @@ const store = new Store(cfg.databaseUrl, logError('database pool'));
 const studentDb = cfg.studentDb && new StudentDb(cfg.studentDb, logError('student database pool'));
 const registry = cfg.registry && new Registry(cfg.registry);
 const builds = cfg.build && cfg.registry && new Builds(kube, store, cfg.build, cfg.registry);
-const exports = cfg.exports && new Exports(kube, store, cfg.template, cfg.exports, new S3Store(cfg.exports), cfg.envName);
+const objects = cfg.exports && new S3Store(cfg.exports);
+const exports = cfg.exports && new Exports(kube, store, cfg.template, cfg.exports, objects!, cfg.envName);
+const restores = cfg.exports && new Restores(kube, store, cfg.template, cfg.exports, objects!);
 const stats = kubeletStats(kube, cfg.kube, cfg.usage);
+// Pages ask every few seconds; the kubelet measures no more often than this.
+const statsNow = shared(10_000, stats);
 const usage = (list: RentalRecord[]) => readUsage(kube, stats, cfg.template, list);
 
 const rentals = new Rentals(kube, cfg.template, store, {
@@ -37,6 +43,7 @@ const rentals = new Rentals(kube, cfg.template, store, {
   ...(registry ? { registry } : {}),
   ...(studentDb ? { studentDb } : {}),
   ...(exports ? { exports } : {}),
+  ...(restores ? { restores } : {}),
   // Stopping an app must work even when metering does not.
   sample: async (r) => {
     try {
@@ -54,15 +61,17 @@ const app = buildApp({
   outbox: store.pool,
   api: (a) => registerRentalApi(a, {
     rentals, store, keys, issuer: cfg.issuer, audience: cfg.audience, allowedClients: cfg.allowedClients, exportsBucket: cfg.exports?.bucket, publicExposure: cfg.publicExposure, maxProcesses: cfg.maxProcesses,
+    capacity: shared(5000, async () => readCapacity(kube, { maxApps: cfg.maxApps, apps: (await rentals.all()).length, builds: cfg.build })),
+    usageNow: async (r) => liveUsage(cfg.template, r, await statsNow()),
   }),
 });
 if (!cfg.template.runtimeClass) app.log.warn('RUNTIME_CLASS is empty: student pods share the host kernel (local dev only)');
 for (const [name, on] of Object.entries({ builds, exports, studentDb, events: cfg.amqpUrl })) if (!on) app.log.warn(`${name}: not configured, switched off`);
 
-const upload = exports && buildUploadApp(cfg.logLevel, (id, token, body) => exports.receive(id, token, body));
+const upload = exports && restores && buildUploadApp(cfg.logLevel, (id, token, body) => exports.receive(id, token, body), (id, token) => restores.send(id, token));
 
 const controller = new Controller({
-  store, rentals, builds, exports, studentDb, readUsage: usage, idleSleep: { minutes: cfg.idleSleepMinutes, visits: traefikVisits(kube, cfg.template) }, usage: cfg.usage, outboxRetentionDays: cfg.outboxRetentionDays, log: app.log, metrics: app.metricsRegistry,
+  store, rentals, builds, exports, restores, studentDb, readUsage: usage, idleSleep: { minutes: cfg.idleSleepMinutes, visits: traefikVisits(kube, cfg.template) }, usage: cfg.usage, outboxRetentionDays: cfg.outboxRetentionDays, log: app.log, metrics: app.metricsRegistry,
   errors: new Counter({ name: 'controller_errors_total', help: 'Failed background steps', labelNames: ['part'], registers: [app.metricsRegistry] }),
 });
 

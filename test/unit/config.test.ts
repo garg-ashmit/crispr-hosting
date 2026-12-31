@@ -22,6 +22,7 @@ describe('in production', () => {
     ['no sandbox', { RUNTIME_CLASS: '', ALLOW_NO_SANDBOX: '1' }],
     ['no sandbox for builds', { BUILD_RUNTIME_CLASS: '', BUILDS_ENABLED: '1', REGISTRY_PUSH_HOST: 'z', REGISTRY_USERNAME: 'u', REGISTRY_PASSWORD: 'p' }],
     ['no certificate', { TLS_CERT_FILE: '' }],
+    ['a cache address that is no host name', { BUILD_CACHE_HOST: 'x"\ny', BUILDS_ENABLED: '1', REGISTRY_PUSH_HOST: 'z', REGISTRY_USERNAME: 'u', REGISTRY_PASSWORD: 'p' }],
     ['a broken domain', { APPS_DOMAIN: 'x y' }],
   ])('refuses to start with %s', (_n, over) => {
     expect(() => loadConfig({ ...good, ...over })).toThrow();

@@ -10,6 +10,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Builds, buildJob } from '../../src/builds.js';
 import { loadConfig } from '../../src/config.js';
@@ -17,9 +18,10 @@ import { Controller } from '../../src/controller.js';
 import { Exports } from '../../src/exports.js';
 import { HttpKube, KubeError, type KubeObject, pathFor } from '../../src/kube/client.js';
 import { Rentals } from '../../src/rentals.js';
+import { restoreJob } from '../../src/restores.js';
 import type { Store } from '../../src/store.js';
 import { ALWAYS_DENIED_V4, ALWAYS_DENIED_V6 } from '../../src/template.js';
-import { freshStore, plan } from '../unit/helpers.js';
+import { direct, freshStore, plan } from '../unit/helpers.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const bin = process.env.ENVTEST_DIR ?? path.join(homedir(), '.cache/crisper-envtest');
@@ -69,7 +71,7 @@ beforeAll(async () => {
   kubectl = (...args) => execFileSync(path.join(bin, 'kubectl'), [`--server=https://127.0.0.1:${api}`, `--certificate-authority=${dir}/certs/apiserver.crt`, '--token=admin-token', ...args], { encoding: 'utf8', stdio: 'pipe', env: { ...process.env, KUBECONFIG: '/dev/null' } });
   execFileSync('npx', ['tsx', 'src/make-secrets.ts', `${dir}/secrets`], { cwd: root, stdio: 'ignore' });
   const fill: Record<string, string> = { '@IMAGE@': 'x/y:1', '@APPS_DOMAIN@': 'student-sites.test', '@CORE_CIDR@': '192.0.2.10/32', '@EGRESS_DENY@': cfg.template.egressDenyCidrs.map((c) => `"${c}"`).join(', '), '@CHECKSUM@': 'x' };
-  for (const f of ['rbac', 'admission-policies', 'sandbox-binding', 'builds', 'registry', 'postgres', 'student-db', 'storage', 'backend']) {
+  for (const f of ['rbac', 'admission-policies', 'sandbox-binding', 'builds', 'cache', 'registry', 'postgres', 'student-db', 'storage', 'backend']) {
     const text = Object.entries(fill).reduce((t, [k, v]) => t.replaceAll(k, v), readFileSync(`${root}/deploy/${f}.yaml`, 'utf8'));
     writeFileSync(`${dir}/${f}.yaml`, text);
     kubectl('apply', '-f', `${dir}/${f}.yaml`);
@@ -78,9 +80,9 @@ beforeAll(async () => {
   kube = await connect(kubectl('-n', 'hosting-system', 'create', 'token', 'hosting-backend').trim());
   ({ store, drop } = await freshStore());
   const builds = new Builds(kube, store, cfg.build!, cfg.registry!);
-  const exports_ = new Exports(kube, store, cfg.template, cfg.exports!, { put: async () => undefined, delete: async () => undefined }, 'test');
+  const exports_ = new Exports(kube, store, cfg.template, cfg.exports!, { put: async () => undefined, get: async () => Readable.from([]), delete: async () => undefined }, 'test');
   const studentDb = { provision: async () => ({ DATABASE_URL: 'postgres://x' }), drop: async () => undefined, allowLogin: async () => undefined };
-  rentals = new Rentals(kube, cfg.template, store, { builds, exports: exports_, studentDb });
+  rentals = new Rentals(kube, cfg.template, store, { builds, exports: exports_, studentDb }, undefined, direct);
   controller = new Controller({
     store, rentals, builds, exports: exports_, readUsage: async () => [], usage: cfg.usage, outboxRetentionDays: 14,
     log: { info: () => undefined, warn: () => undefined, error: (o) => { throw (o as { err: Error }).err; } },
@@ -136,6 +138,8 @@ describe('lifecycle with the backend token', () => {
     const x = await rentals.startExport(id);
     const job = (await admin.get<KubeObject>(pathFor('batch/v1', 'Job', `rental-${id}`, `export-${x.id}`)))!;
     expect(await admin.create(podFrom(job, 'export-pod'))).toBe(true);
+    const filled = restoreJob(cfg.template, cfg.exports!, await rentals.record(id), randomUUID(), 't');
+    expect(await admin.create(podFrom(filled, 'restore-pod'))).toBe(true);
     // The pod has not started, so there is no log yet. This also proves the pods/log permission.
     expect(await rentals.logs(id, { tail: 10 })).toBe('');
   });
@@ -245,6 +249,9 @@ describe('guards apply to everybody, admins included', () => {
     const builder = (s: any) => s.initContainers.find((c: any) => c.name === 'build');
     const pod = podFrom(buildJob(cfg.build!, cfg.registry!, { id: randomUUID(), rental_id: id, git_url: 'https://g/x', git_ref: null, root_dir: null }), 'b');
     expect(await tryPod(pod, () => undefined)).toBe(true);
+    const ready = podFrom(buildJob(cfg.build!, cfg.registry!, { id: randomUUID(), rental_id: id, git_url: '', git_ref: null, root_dir: null, source_image: 'docker.io/a/b:1' }), 'i');
+    expect(await tryPod(ready, () => undefined)).toBe(true);
+    await refused(tryPod(ready, (s) => { s.initContainers.find((c: any) => c.name === 'fetch').volumeMounts.push({ name: 'auth', mountPath: '/auth' }); }), /build/);
     for (const change of [
       (s: any) => { delete s.runtimeClassName; },
       (s: any) => { builder(s).securityContext.privileged = true; },
@@ -260,9 +267,10 @@ describe('guards apply to everybody, admins included', () => {
   });
 });
 
-it('builds.yaml denies the same addresses as student apps', () => {
-  const text = readFileSync(`${dir}/builds.yaml`, 'utf8');
-  for (const c of [...ALWAYS_DENIED_V4, ...ALWAYS_DENIED_V6, ...cfg.template.egressDenyCidrs]) expect(text).toContain(`"${c}"`);
+it('builds.yaml and cache.yaml deny the same addresses as student apps', () => {
+  const text = (f: string) => readFileSync(`${dir}/${f}.yaml`, 'utf8');
+  for (const c of [...ALWAYS_DENIED_V4, ...ALWAYS_DENIED_V6, ...cfg.template.egressDenyCidrs]) expect(text('builds')).toContain(`"${c}"`);
+  for (const c of [...ALWAYS_DENIED_V4, ...cfg.template.egressDenyCidrs]) expect(text('cache')).toContain(`"${c}"`); // IPv4 only
 });
 
 it('builds and apps reach the internet only on ports 80 and 443, and never the closed ranges', async () => {

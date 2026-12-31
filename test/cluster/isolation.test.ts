@@ -17,7 +17,7 @@ import { loadConfig } from '../../src/config.js';
 import { HttpKube, KubeError } from '../../src/kube/client.js';
 import { Rentals } from '../../src/rentals.js';
 import { networkGate } from '../../src/template.js';
-import { freshStore } from '../unit/helpers.js';
+import { direct, freshStore } from '../unit/helpers.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const sh = promisify(execFile);
@@ -26,7 +26,7 @@ const kubectl = async (...args: string[]): Promise<string> => (await sh('kubectl
 const cfg = loadConfig({ OIDC_ISSUER: 'http://unused', ENV_NAME: 'test', DATABASE_URL: 'unused', BUILDS_ENABLED: '1', REGISTRY_PUSH_HOST: 'zot.hosting-registry.svc:5000', REGISTRY_INSECURE: '1', REGISTRY_USERNAME: 'unused', REGISTRY_PASSWORD: 'unused', ...process.env });
 const kube = new HttpKube(cfg.kube);
 const { store, drop } = await freshStore();
-const rentals = new Rentals(kube, cfg.template, store);
+const rentals = new Rentals(kube, cfg.template, store, {}, undefined, direct);
 
 const PROBE_IMAGE = 'docker.io/curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69';
 const SERVER_IMAGE = 'docker.io/traefik/whoami:v1.10.3@sha256:43a68d10b9dfcfc3ffbfe4dd42100dc9aeaf29b3a5636c856337a5940f1b4f1c';
@@ -173,7 +173,7 @@ describe('a student pod cannot reach', () => {
 
 describe('hosting parts a student pod cannot reach', () => {
   it('the backend API and database, the registry, and the student database when the plan has none', async () => {
-    for (const url of ['http://hosting-backend.hosting-system.svc:8080/healthz', 'http://hosting-backend.hosting-system.svc:8081/', 'http://hosting-backend.hosting-system.svc:8082/', `https://${nodeIp}:30443/healthz`, 'http://hosting-postgres.hosting-system.svc:5432/', 'http://zot.hosting-registry.svc:5000/v2/', 'http://student-postgres.hosting-databases.svc:5432/']) {
+    for (const url of ['http://hosting-backend.hosting-system.svc:8080/healthz', 'http://hosting-backend.hosting-system.svc:8081/', 'http://hosting-backend.hosting-system.svc:8082/', `https://${nodeIp}:30443/healthz`, 'http://hosting-postgres.hosting-system.svc:5432/', 'http://zot.hosting-registry.svc:5000/v2/', 'http://cache.hosting-cache.svc:8080/healthz', 'http://cache.hosting-cache.svc:8081/express', 'http://student-postgres.hosting-databases.svc:5432/']) {
       expectBlocked(await curlFrom(nsA, url));
     }
   });
@@ -312,6 +312,8 @@ it('a hostile Dockerfile reaches nothing and finds no secrets while it is built'
     // Host network and no process isolation: exactly what a RUN step gets.
     `RUN ${Object.entries(targets).map(([n, t]) => `(nc -z -w 3 ${t} && echo "${n}=OPEN" || echo "${n}=blocked")`).join('; ')}`,
     'RUN echo "kernel=$(uname -r)"; wget -S -qO- http://zot.hosting-registry.svc:5000/v2/_catalog 2>&1 | grep -q " 401 " && echo registry=refused || echo registry=open',
+    // The cache gives, and takes nothing: no other address behind it, no other way to ask, and our headers change nothing for others.
+    `RUN c=http://cache.hosting-cache.svc.cluster.local; ask() { wget -T 20 -S -qO- "$@" 2>&1 | grep -oE 'HTTP/1.1 [0-9]+' | tail -1 | cut -d' ' -f2; }; echo "cache_works=$(ask $c:8081/is-number)"; echo "cache_post=$(ask --post-data=x $c:8081/is-number)"; echo "cache_other=$(ask $c:8080/etc/passwd)$(ask $c:8082/files/../simple/)$(ask "$c:8081//example.org/")"; echo "cache_header=$(wget -T 20 -qO- --header 'Host: example.org' --header 'X-Forwarded-Host: example.org' $c:8081/is-number | grep -c example.org)"`,
     'RUN echo "secrets=$(cat /proc/*/environ 2>/dev/null | tr "\\0" "\\n" | grep -ciE "password|token|auth")"; echo "files=$(ls -d /auth /proc/1/root/auth /var/run/secrets/kubernetes.io 2>/dev/null | wc -l)"',
     'CMD ["true"]',
   ].join('\n');
@@ -327,7 +329,7 @@ it('a hostile Dockerfile reaches nothing and finds no secrets while it is built'
     const pods = await kubectl('get', 'pods', '-n', 'hosting-builds', '-l', `job-name=build-${build}`, '-o', 'jsonpath={.items[*].status}');
     const seen = Object.fromEntries([...log.matchAll(/^#\d+ [\d.]+ (\w+)=(\S+)$/gm)].map((m) => [m[1]!, m[2]!]));
     for (const n of Object.keys(targets)) expect(seen[n], `${n}: ${log.slice(-1500)} POD ${pods}`).toBe(n === 'control_internet' ? 'OPEN' : 'blocked');
-    expect(seen).toMatchObject({ registry: 'refused', secrets: '0', files: '0' });
+    expect(seen).toMatchObject({ cache_works: '200', cache_post: '405', cache_other: expect.stringMatching(/^40\d40\d40\d$/), cache_header: '0', registry: 'refused', secrets: '0', files: '0' });
     if (cfg.build!.runtimeClass === 'gvisor') expect(seen.kernel).toContain('gvisor');
   } finally {
     await kubectl('delete', 'job', '-n', 'hosting-builds', `build-${build}`).catch(() => undefined);

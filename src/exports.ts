@@ -1,4 +1,4 @@
-import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { type Readable, Transform } from 'node:stream';
@@ -115,6 +115,7 @@ export function exportJob(t: TemplateSettings, e: ExportSettings, r: RentalRecor
 
 export interface ObjectStore {
   put(key: string, body: Readable): Promise<void>;
+  get(key: string): Promise<Readable>;
   delete(key: string): Promise<void>;
 }
 
@@ -126,6 +127,9 @@ export class S3Store implements ObjectStore {
   async put(key: string, body: Readable): Promise<void> {
     // A failed upload is aborted by the library.
     await new Upload({ client: this.s3, params: { Bucket: this.e.bucket, Key: key, Body: body, ContentType: 'application/zstd' }, partSize: 32 * 1024 * 1024, queueSize: 2 }).done();
+  }
+  async get(key: string): Promise<Readable> {
+    return (await this.s3.send(new GetObjectCommand({ Bucket: this.e.bucket, Key: key }))).Body as Readable;
   }
   async delete(key: string): Promise<void> {
     await this.s3.send(new DeleteObjectCommand({ Bucket: this.e.bucket, Key: key }));

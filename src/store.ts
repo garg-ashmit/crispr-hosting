@@ -5,9 +5,12 @@ import type { RentalState } from './model.js';
 export interface Build {
   id: string;
   rental_id: string;
+  /** Empty when a ready image is copied instead. */
   git_url: string;
   git_ref: string | null;
   root_dir: string | null;
+  /** A ready public image instead of a repository. */
+  source_image: string | null;
   /** What was recognised: static, vite, flask, dockerfile ... null until then. */
   stack: string | null;
   state: 'queued' | 'running' | 'succeeded' | 'failed';
@@ -29,6 +32,16 @@ export interface Export {
   object_key: string;
   bytes: string | null;
   created_at: Date;
+}
+
+/** A new app being filled from a copy. */
+export interface Restore {
+  id: string;
+  rental_id: string;
+  export_id: string;
+  state: 'running' | 'done' | 'failed';
+  message: string;
+  updated_at: Date;
 }
 
 export interface Tombstone {
@@ -61,8 +74,9 @@ export interface UsageRow {
   egress_bytes: number;
 }
 
-const BUILD_COLUMNS = 'id, rental_id, git_url, git_ref, root_dir, stack, state, message, commit_sha, image, started_at, finished_at, created_at';
+const BUILD_COLUMNS = 'id, rental_id, git_url, git_ref, root_dir, source_image, stack, state, message, commit_sha, image, started_at, finished_at, created_at';
 const EXPORT_COLUMNS = 'id, rental_id, owner_sub, state, message, object_key, bytes, created_at';
+const RESTORE_COLUMNS = 'id, rental_id, export_id, state, message, updated_at';
 /** Advisory lock keys. Usage writes and reads share one, so a sample never appears behind a cursor the core already passed. */
 const USAGE_LOCK = 7001;
 const CONTROLLER_LOCK = 7002;
@@ -158,6 +172,7 @@ export class Store {
       await c.query('INSERT INTO tombstones (rental_id, owner_sub, app, rental_created_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING', [r.rentalId, r.ownerSub, r.app, r.createdAt]);
       await c.query('UPDATE builds SET log = NULL, updated_at = now() WHERE rental_id = $1', [r.rentalId]);
       await c.query('DELETE FROM usage_counters WHERE rental_id = $1', [r.rentalId]);
+      await c.query('DELETE FROM restores WHERE rental_id = $1', [r.rentalId]);
     });
   }
 
@@ -168,11 +183,11 @@ export class Store {
   // --- builds
 
   /** Queues a build. Older open builds of the rental are replaced; their ids are returned so their jobs can be removed. */
-  queueBuild(rentalId: string, gitUrl: string, gitRef: string | undefined, rootDir?: string): Promise<{ id: string; replaced: string[] }> {
+  queueBuild(rentalId: string, s: { git_url?: string | undefined; git_ref?: string | undefined; root_dir?: string | undefined; image?: string }): Promise<{ id: string; replaced: string[] }> {
     return this.tx(async (c) => {
       const replaced = await this.closeBuilds(c, rentalId, 'Replaced by a newer build.');
       const id = randomUUID();
-      await c.query(`INSERT INTO builds (id, rental_id, git_url, git_ref, root_dir, state, message) VALUES ($1, $2, $3, $4, $5, 'queued', 'Waiting for a free build slot.')`, [id, rentalId, gitUrl, gitRef ?? null, rootDir ?? null]);
+      await c.query(`INSERT INTO builds (id, rental_id, git_url, git_ref, root_dir, source_image, stack, state, message) VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', 'Waiting for a free build slot.')`, [id, rentalId, s.git_url ?? '', s.git_ref ?? null, s.root_dir ?? null, s.image ?? null, s.image ? 'image' : null]);
       return { id, replaced };
     });
   }
@@ -256,7 +271,7 @@ export class Store {
   }
 
   async oldExports(days: number): Promise<Export[]> {
-    return (await this.pool.query<Export>(`SELECT ${EXPORT_COLUMNS} FROM exports WHERE state <> 'running' AND updated_at < now() - make_interval(days => $1)`, [days])).rows;
+    return (await this.pool.query<Export>(`SELECT ${EXPORT_COLUMNS} FROM exports WHERE state <> 'running' AND updated_at < now() - make_interval(days => $1) AND NOT EXISTS (SELECT 1 FROM restores r WHERE r.export_id = exports.id AND r.state = 'running')`, [days])).rows;
   }
 
   async exportsOf(rentalId: string): Promise<Export[]> {
@@ -284,6 +299,45 @@ export class Store {
 
   async finishExport(id: string, state: 'ready' | 'failed', message: string): Promise<void> {
     await this.pool.query(`UPDATE exports SET state = $2, message = $3, token_hash = NULL, updated_at = now() WHERE id = $1 AND state = 'running'`, [id, state, message]);
+  }
+
+  /** Any copy by its id: a new app asks for the copy of an older one. */
+  async exportById(id: string): Promise<Export | undefined> {
+    return (await this.pool.query<Export>(`SELECT ${EXPORT_COLUMNS} FROM exports WHERE id = $1`, [id])).rows[0];
+  }
+
+  // --- restores
+
+  /** A new attempt; an older one of the same app is replaced. */
+  async newRestore(rentalId: string, exportId: string): Promise<Restore> {
+    return (await this.pool.query<Restore>(
+      `INSERT INTO restores (rental_id, id, export_id, state) VALUES ($1, $2, $3, 'running')
+       ON CONFLICT (rental_id) DO UPDATE SET id = $2, export_id = $3, state = 'running', message = '', token_hash = NULL, updated_at = now() RETURNING ${RESTORE_COLUMNS}`,
+      [rentalId, randomUUID(), exportId],
+    )).rows[0]!;
+  }
+
+  async restore(rentalId: string): Promise<Restore | undefined> {
+    return (await this.pool.query<Restore>(`SELECT ${RESTORE_COLUMNS} FROM restores WHERE rental_id = $1`, [rentalId])).rows[0];
+  }
+
+  async runningRestores(): Promise<Restore[]> {
+    return (await this.pool.query<Restore>(`SELECT ${RESTORE_COLUMNS} FROM restores WHERE state = 'running'`)).rows;
+  }
+
+  async setRestoreToken(id: string, token: string): Promise<void> {
+    await this.pool.query('UPDATE restores SET token_hash = $2, updated_at = now() WHERE id = $1', [id, sha256(token)]);
+  }
+
+  /** Spends the download token. undefined: unknown, used, or the copy is gone. */
+  async claimRestore(id: string, token: string): Promise<{ object_key: string; bytes: string } | undefined> {
+    return (await this.pool.query<{ object_key: string; bytes: string }>(
+      `UPDATE restores r SET token_hash = NULL, updated_at = now() FROM exports x WHERE r.id = $1 AND r.token_hash = $2 AND r.state = 'running' AND x.id = r.export_id AND x.state = 'ready' RETURNING x.object_key, x.bytes`,
+      [id, sha256(token)])).rows[0];
+  }
+
+  async finishRestore(id: string, state: 'done' | 'failed', message: string): Promise<void> {
+    await this.pool.query(`UPDATE restores SET state = $2, message = $3, token_hash = NULL, updated_at = now() WHERE id = $1 AND state = 'running'`, [id, state, message]);
   }
 
   // --- usage

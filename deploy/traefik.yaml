@@ -4,6 +4,22 @@ kind: TLSStore
 metadata: { name: default, namespace: kube-system }
 spec: { defaultCertificate: { secretName: student-sites } }
 ---
+# How many connections Traefik holds open to each app, for src/activity.ts: Traefik's own numbers say nothing about a WebSocket while it is open. A helper in Traefik's pod
+# reads the pod's own connection table: no rights, no token, and nothing in the students' apps. Connections from visitors are left out, so no address of a visitor leaves the pod.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: traefik-connections, namespace: kube-system }
+data:
+  list: |
+    #!/bin/sh
+    # Lines of /proc/net/tcp: $2 own address, $3 other address, $4 state (0A listening, 01 open). A connection to a port we listen on comes from a visitor.
+    printf 'Content-Type: text/plain\r\n\r\n'
+    awk '$4 == "0A" { split($2, a, ":"); ours[a[2]] }
+      $4 == "01" { own[++n] = $2; other[n] = $3 }
+      END { for (i = 1; i <= n; i++) { split(own[i], a, ":"); if (!(a[2] in ours)) count[other[i]]++ }
+        for (o in count) print o, count[o]
+        print "end" }' /proc/net/tcp /proc/net/tcp6
+---
 # A site without a running pod (first start, a new version taking over, a crash) gets no route, so its visitors reach the waker with its readable page
 # instead of Traefik's bare "no available server". k3s installs Traefik again with this.
 apiVersion: helm.cattle.io/v1
@@ -14,3 +30,17 @@ spec:
     providers:
       kubernetesIngress:
         allowEmptyServices: false
+    deployment:
+      additionalContainers:
+        - name: connections
+          image: docker.io/rancher/mirrored-library-busybox:1.37.0@sha256:101b4afd76732482eff9b95cae5f94bcf295e521fbec4e01b69c5421f3f3f3e5
+          # The shell is there for the stop signal, which the first process of a container does not get by default.
+          command: [sh, -c, "trap 'exit 0' TERM; httpd -f -p 9102 -h /www & wait"]
+          ports: [{ name: connections, containerPort: 9102 }]
+          readinessProbe: { httpGet: { path: /cgi-bin/list, port: connections }, periodSeconds: 10 }
+          resources: { requests: { cpu: 5m, memory: 8Mi }, limits: { cpu: 200m, memory: 32Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: connections, mountPath: /www/cgi-bin }]
+      additionalVolumes:
+        - name: connections
+          configMap: { name: traefik-connections, defaultMode: 0555 }

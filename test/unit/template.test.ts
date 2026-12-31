@@ -107,8 +107,9 @@ describe('deployment', () => {
   });
 
   it('scales to zero when suspended or not built yet, and keeps the volume', () => {
+    const { built_image: _, ...withoutImage } = record({ spec: { app: 'x-app', git_url: 'https://git.example/x.git' } });
     expect((deployment(settings, record({ desired: 'suspended' })).spec as any).replicas).toBe(0);
-    expect((deployment(settings, record({ spec: { app: 'x-app', git_url: 'https://git.example/x.git' } })).spec as any).replicas).toBe(0);
+    expect((deployment(settings, withoutImage).spec as any).replicas).toBe(0);
     expect((deployment(settings, record()).spec as any).replicas).toBe(1);
     expect(podSpec(deployment(settings, record({ desired: 'suspended' }))).volumes.map((v: any) => v.name)).toContain('data');
   });

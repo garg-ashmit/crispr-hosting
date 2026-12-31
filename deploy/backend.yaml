@@ -10,6 +10,7 @@ data:
   # Plain HTTP inside the cluster; the login is limited to rentals/**.
   REGISTRY_INSECURE: "1"
   REGISTRY_USERNAME: backend
+  BUILD_CACHE_HOST: cache.hosting-cache.svc.cluster.local
   TLS_CERT_FILE: /tls/tls.crt
   TLS_KEY_FILE: /tls/tls.key
 ---

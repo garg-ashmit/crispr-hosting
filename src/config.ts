@@ -88,6 +88,8 @@ export interface BuildSettings {
   buildkitImage: string;
   /** Asked before Docker Hub, whose download limit counts per address: every build pulls its base image again, and a whole network may share one address. */
   dockerHubMirror: string;
+  /** Host name of the cache for base images and packages (deploy/cache.yaml). Unset: everything comes from the internet. */
+  cacheHost: string | undefined;
   skopeoImage: string;
   /** Sandbox for build pods, by default the same as for apps. RUN steps are student code. */
   runtimeClass: string;
@@ -168,7 +170,7 @@ function num(env: NodeJS.ProcessEnv, name: string, fallback: number, zero = fals
 
 /** Goes into BuildKit's configuration file. */
 function mirror(host: string): string {
-  if (!/^[a-z0-9.-]+(:\d+)?(\/[a-z0-9._\/-]+)?$/i.test(host)) throw new Error('BUILD_DOCKER_HUB_MIRROR must be a host name');
+  if (!/^[a-z0-9.-]+(:\d+)?(\/[a-z0-9._\/-]+)?$/i.test(host)) throw new Error('BUILD_DOCKER_HUB_MIRROR and BUILD_CACHE_HOST must be host names');
   return host;
 }
 
@@ -269,6 +271,7 @@ function readConfig(env: NodeJS.ProcessEnv): Config {
           gitImage: env.BUILD_GIT_IMAGE ?? 'docker.io/alpine/git:v2.54.0@sha256:6a1fdb962814ca11508ca8d1bab94375b5b7ac4e4a9a40981c29fc32c02f095d',
           nodeImage: env.BUILD_NODE_IMAGE ?? 'docker.io/library/node:22.22.0-alpine3.22@sha256:7aa86fa052f6e4b101557ccb56717cb4311be1334381f526fe013418fe157384',
           dockerHubMirror: mirror(env.BUILD_DOCKER_HUB_MIRROR ?? 'mirror.gcr.io'),
+          cacheHost: env.BUILD_CACHE_HOST ? mirror(env.BUILD_CACHE_HOST) : undefined,
           buildkitImage: env.BUILD_BUILDKIT_IMAGE ?? 'docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be',
           skopeoImage: env.BUILD_SKOPEO_IMAGE ?? 'quay.io/skopeo/stable:v1.22.2@sha256:2b7d76dde38c5924e1945348840c58786fc192201f2fd545832e58b53d26f7b8',
           runtimeClass: env.BUILD_RUNTIME_CLASS ?? runtimeClass,

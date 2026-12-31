@@ -32,7 +32,7 @@ export interface RentalRecord {
   owner_sub: string;
   plan: Plan;
   spec: Spec;
-  /** Image of the last successful build, pinned by digest. spec.image wins over it. */
+  /** The image that runs: from the last successful build, or our copy of spec.image. Pinned by digest. */
   built_image?: string;
   desired: DesiredState;
   /** Why it was suspended by this backend itself (plan run time used up). */
@@ -45,6 +45,8 @@ export interface RentalRecord {
   idle?: 'asleep' | 'waking';
   /** A new pod is taking over. The waker answers until it is ready. */
   swapping?: boolean;
+  /** Its files and database are being filled from a copy (restores.ts). It must not start before, or it would write into half of its data. */
+  restoring?: boolean;
   /** The app's database and its Secret exist. */
   has_database?: boolean;
   /** The volume holds more than 1.5 GB: the student is warned that a last copy may not fit. */
@@ -54,9 +56,9 @@ export interface RentalRecord {
 }
 
 export const namespaceName = (t: TemplateSettings, rentalId: string): string => `${t.namespacePrefix}${rentalId}`;
-export const imageOf = (r: RentalRecord): string | undefined => r.spec.image ?? r.built_image;
+export const imageOf = (r: RentalRecord): string | undefined => r.built_image;
 /** The app should have a pod. */
-export const shouldRun = (r: RentalRecord): boolean => r.desired === 'running' && !!imageOf(r) && r.idle !== 'asleep';
+export const shouldRun = (r: RentalRecord): boolean => r.desired === 'running' && !!imageOf(r) && r.idle !== 'asleep' && !r.restoring;
 /** The app has its own route. Without one the backend's waker answers for it (waker.ts), until a woken app is ready. */
 export const hasRoute = (r: RentalRecord): boolean => shouldRun(r) && !r.idle && !r.swapping;
 export const appHost = (t: TemplateSettings, app: string): string => `${app}.${t.appsDomain}`;

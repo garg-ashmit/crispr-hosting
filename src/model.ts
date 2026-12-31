@@ -29,7 +29,7 @@ export interface Spec {
   git_ref?: string;
   /** Folder of the app inside the repository. Absent: the top folder. */
   root_dir?: string;
-  /** Ready image, used instead of building. */
+  /** Ready public image, used instead of building: host/name:tag or host/name@digest (parseImage). Copied into our own registry before it runs (builds.ts). */
   image?: string;
   /** Port the app listens on. PORT is set to it. */
   port?: number;
@@ -44,6 +44,8 @@ export interface PutBody {
   owner_sub: string;
   plan: Plan;
   spec: Spec & { env?: AppEnv };
+  /** Id of a last copy: a new app starts with its files and database. */
+  restore_from?: string;
 }
 
 export class InvalidInput extends Error {}
@@ -51,11 +53,11 @@ export class InvalidInput extends Error {}
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const APP = /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/;
 /** Names that would look official or collide with platform hosts. */
-const RESERVED_APPS = new Set(['www', 'api', 'admin', 'auth', 'login', 'mail', 'git', 'crispr', 'crisper', 'status', 'traefik', 'dashboard', 'registry']);
+const RESERVED_APPS = new Set(['www', 'api', 'admin', 'auth', 'login', 'mail', 'git', 'crispr', 'crisper', 'status', 'traefik', 'dashboard', 'registry',
+  'one', 'crispr-one', 'rentals', 'library', 'drop', 'news', 'staff', 'games', 'minecraft', 'authbahn', 'vanika', 'account', 'signin', 'sign-in', 'password', 'help', 'support']);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 /** Set by the platform: a student cannot override them. */
 const RESERVED_ENV = new Set(['PORT', 'KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT']);
-const IMAGE = /^[a-z0-9][a-z0-9._\-/:@]{0,250}$/;
 /** https only (the builder has no ssh keys), and no user:password@, which would end up in the record and in build logs. */
 const GIT_URL = /^https:\/\/[a-z0-9.-]+(:443)?\/[^\s'"`$;|&<>\\@]+$/i;
 const GIT_REF = /^[A-Za-z0-9][A-Za-z0-9._\-/]{0,199}$/;
@@ -118,6 +120,31 @@ export function parseEnvPatch(v: unknown): { set: AppEnv; unset: string[] } {
   return { set, unset };
 }
 
+const IMAGE_PART = /^[a-z0-9]+([._-]+[a-z0-9]+)*$/;
+/** A name on the public internet: no port, no address, not one of the endings that only exist inside a network. */
+const PUBLIC_HOST = /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/;
+const INNER_HOST = /\.(internal|local|localdomain|localhost|svc|cluster|lan|home|corp|intranet|arpa|test|invalid)$/;
+
+/**
+ * "nginx" -> docker.io/library/nginx:latest. Only public registries: the cluster's own one holds the images of other students, and nothing here may be used
+ * to look around in the network of this server.
+ */
+export function parseImage(v: unknown): string {
+  const bad = (why = 'spec.image is not a valid image, for example docker.io/name/app:1.0'): InvalidInput => new InvalidInput(why);
+  if (typeof v !== 'string' || v.length > 300) throw bad();
+  const m = /^([^@]+)(?:@(sha256:[0-9a-f]{64}))?$/.exec(v);
+  if (!m) throw bad();
+  const parts = m[1]!.split('/');
+  let host = 'docker.io';
+  if (parts.length > 1 && /[.:]|^localhost$/.test(parts[0]!)) host = parts.shift()!.replace(/:443$/, '').replace(/^(index|registry-1)\.docker\.io$/, 'docker.io');
+  if (!PUBLIC_HOST.test(host) || INNER_HOST.test(host)) throw bad('spec.image must come from a public registry, for example docker.io or ghcr.io');
+  const [last, tag = 'latest', ...more] = parts.pop()!.split(':');
+  const names = [...parts, last!];
+  if (more.length || !/^\w[\w.-]{0,127}$/.test(tag) || !names.every((n) => IMAGE_PART.test(n))) throw bad();
+  if (host === 'docker.io' && names.length === 1) names.unshift('library');
+  return `${host}/${names.join('/')}${m[2] ? `@${m[2]}` : `:${tag}`}`;
+}
+
 export function parseSpec(v: unknown): { spec: Spec; env: AppEnv | undefined } {
   if (!v || typeof v !== 'object') throw new InvalidInput('spec is required');
   const s = v as Record<string, unknown>;
@@ -126,7 +153,7 @@ export function parseSpec(v: unknown): { spec: Spec; env: AppEnv | undefined } {
   if (s.git_url !== undefined && (typeof s.git_url !== 'string' || s.git_url.length > 500 || !GIT_URL.test(s.git_url))) throw new InvalidInput('spec.git_url must be an https git URL without a user name, password or port');
   if (s.git_ref !== undefined && (typeof s.git_ref !== 'string' || !GIT_REF.test(s.git_ref) || s.git_ref.includes('..'))) throw new InvalidInput('spec.git_ref is not a valid branch, tag or commit');
   if (s.root_dir !== undefined && (typeof s.root_dir !== 'string' || s.root_dir.length > 200 || !ROOT_DIR.test(s.root_dir))) throw new InvalidInput('spec.root_dir must be a folder inside the repository, for example "frontend"');
-  if (s.image !== undefined && (typeof s.image !== 'string' || !IMAGE.test(s.image))) throw new InvalidInput('spec.image is not a valid image reference');
+  const image = s.image === undefined ? undefined : parseImage(s.image);
   if (s.git_url === undefined && s.image === undefined) throw new InvalidInput('spec needs git_url or image');
   if (s.exposure !== undefined && s.exposure !== 'campus' && s.exposure !== 'public') throw new InvalidInput('spec.exposure must be "campus" or "public"');
   const port = s.port === undefined ? 8080 : int(s.port, 'spec.port', 1024, 65_535);
@@ -136,14 +163,15 @@ export function parseSpec(v: unknown): { spec: Spec; env: AppEnv | undefined } {
   if (s.git_url !== undefined) spec.git_url = s.git_url as string;
   if (s.git_ref !== undefined) spec.git_ref = s.git_ref as string;
   if (s.root_dir !== undefined) spec.root_dir = s.root_dir as string;
-  if (s.image !== undefined) spec.image = s.image as string;
+  if (image) spec.image = image;
   if (s.exposure === 'public') spec.exposure = 'public';
   return { spec, env };
 }
 
-export function parsePutBody(v: unknown, maxProcesses?: number): { ownerSub: string; plan: Plan; spec: Spec; env: AppEnv | undefined } {
+export function parsePutBody(v: unknown, maxProcesses?: number): { ownerSub: string; plan: Plan; spec: Spec; env: AppEnv | undefined; restoreFrom: string | undefined } {
   if (!v || typeof v !== 'object') throw new InvalidInput('JSON body required');
   const b = v as Record<string, unknown>;
   if (typeof b.owner_sub !== 'string' || !UUID.test(b.owner_sub)) throw new InvalidInput('owner_sub must be a Crispr One user id (uuid)');
-  return { ownerSub: b.owner_sub, plan: parsePlan(b.plan, maxProcesses), ...parseSpec(b.spec) };
+  if (b.restore_from !== undefined && (typeof b.restore_from !== 'string' || !UUID.test(b.restore_from))) throw new InvalidInput('restore_from must be an export id (uuid)');
+  return { restoreFrom: b.restore_from as string | undefined, ownerSub: b.owner_sub, plan: parsePlan(b.plan, maxProcesses), ...parseSpec(b.spec) };
 }

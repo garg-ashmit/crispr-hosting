@@ -24,7 +24,7 @@ flowchart LR
 
 - **No Dockerfile needed** for common Node.js, Python, Go, Java and PHP projects and plain websites.
 - **Student code is treated as hostile**, while it is built and while it runs: gVisor sandbox, no root, read-only system, no way to private networks or to other apps, limits on CPU, memory, processes, disk and builds.
-- **Sites sleep** when nobody visits them for 30 minutes and wake at the next visit, so a small server can hold many. Background work, such as timers and bots, stops while a site sleeps.
+- **Sites sleep** when nobody visits them for 3 hours and wake at the next visit, so a small server can hold many. An open connection, such as a game over a WebSocket, keeps a site awake. Background work, such as timers and bots, stops while a site sleeps.
 - Logs, environment variables, an optional PostgreSQL database per app, usage numbers for billing, exports, backup and restore.
 
 ## Try it on a laptop
@@ -65,14 +65,18 @@ App names are claimed atomically (a ConfigMap per name in `hosting-system`), so 
 | Part | Where | What it does |
 | --- | --- | --- |
 | Builder | `src/builds.ts`, `deploy/builds.yaml` | One Job per build: clone, find or write the Dockerfile, rootless BuildKit, push. Student code never sees the registry login. Deployed by digest |
+| Ready images | `src/builds.ts` | An `image` instead of a repository: fetched in the same sandbox, at most 2 GB unpacked, and copied into our registry. Only public registries, never our own. The app keeps its copy when the public image changes |
+| Cache | `deploy/cache.yaml` | nginx with at most 16 GB: base images from Docker Hub, packages of npm, pip and Go. Only builds reach it, and they cannot put anything into it. Without it they use the internet |
 | Detector | `src/detector.js` | Writes a Dockerfile for repositories without one. Runs inside the build pod and only reads student files |
 | Network gate | `networkGate` in `src/template.ts` | First step of every app, build and export pod: waits until the network policy is active, because k3s applies it a moment after the pod starts |
 | Registry | `src/registry.ts`, `deploy/registry.yaml` | Zot. The builder pushes, nodes pull, the backend deletes. The last 3 images per app are kept |
 | Student databases | `src/student-db.ts`, `deploy/student-db.yaml` | One database and role per rental. Over its size: read-only; over twice its size: blocked |
 | Last copy | `src/exports.ts` | `/data`, a database dump and a note with the git address and commit as `.tar.zst`, at most 2 GB, without `node_modules` and the like. Sent through the backend to the `exports` bucket with a one-time token; deleted after 7 days |
+| Start from a copy | `src/restores.ts` | `restore_from`: a new app gets the files and the database of a last copy before it starts for the first time. The environment variables are not in a copy |
+| Capacity | `src/capacity.ts` | How full the server is, counted by what the plans promise: `busy` from 80 %, `full` from 95 % |
 | Usage | `src/usage.ts`, `src/store.ts` | Kubelet counters every 5 minutes, kept 90 days |
 | Volumes | `deploy/storage.yaml` | A folder with an XFS project quota on the second disk, so no app can use more than its plan |
-| Sleep | `src/activity.ts`, `Rentals.sleep` | Reads the ingress controller's request counters. An app without a visit for `IDLE_SLEEP_MINUTES` gets no pod and no route. 30 minutes in `deploy/settings.env.example` |
+| Sleep | `src/activity.ts`, `Rentals.sleep` | Reads the ingress controller's request counters, and its open connections to each app from a small helper in its pod (`deploy/traefik.yaml`). An app without a visit or an open connection for `IDLE_SLEEP_MINUTES` gets no pod and no route. 180 minutes in `deploy/settings.env.example`. Without reliable numbers nothing sleeps |
 | Waker | `src/waker.ts` | Answers for every student address that cannot answer itself (asleep, being built, starting, stopped, broken, unknown) with a page that reloads by itself. A visit starts a sleeping app |
 | Controller | `src/controller.ts` | Every 5 seconds: builds, exports, state events, run time limits, sleep, repair, abuse detection (reports only), clean-up |
 | Events | `src/outbox.ts` | `rental.state_changed` through an outbox to RabbitMQ. It only checks that the exchange exists and creates nothing on the broker |
@@ -90,14 +94,16 @@ Every call needs a bearer token of the platform's OpenID Connect provider: audie
 
 | | |
 | --- | --- |
-| `PUT /v1/rentals/{id}` | create or update: `owner_sub`, `plan`, `spec` = `{app, git_url, git_ref?, root_dir?, port?, env?, exposure?}` (or `image` instead of `git_url`). `exposure`: `campus` (default) or `public`, which is locked: 409 `exposure_locked` |
+| `PUT /v1/rentals/{id}` | create or update: `owner_sub`, `plan`, `spec` = `{app, git_url, git_ref?, root_dir?, port?, env?, exposure?}` (or `image` instead of `git_url`), and for a new app `restore_from`: the `export_id` of a last copy of the same owner. `exposure`: `campus` (default) or `public`, which is locked: 409 `exposure_locked` |
 | `GET /v1/capabilities` | `{public_exposure, reason}`: whether `public` is accepted |
+| `GET /v1/capacity` | `{state: normal, busy or full, used, total}`: memory in MiB, promised to awake apps and available for apps |
+| `GET .../usage` | `{state: running or paused, cpu_percent, memory_percent}`: now, in percent of the plan; `null` while there are no numbers |
 | `GET /v1/rentals/{id}`, `DELETE` | state and address; remove everything. A finished last copy stays its 7 days; `DELETE ...?permanent=true` removes it too |
 | `POST .../suspend`, `.../resume`, `.../restart` | |
 | `PATCH .../env` | `{set: {NAME: "value"}, unset: ["NAME"]}` |
 | `GET .../logs?since=&tail=` | app output as text |
 | `GET .../builds`, `.../builds/{id}/log` | |
-| `POST .../builds` | deploy again (20 builds a day per app, then 429): build the newest commit; the running version stays up during the build, then there is a short pause |
+| `POST .../builds` | deploy again (20 builds a day per app, then 429): build the newest commit, or fetch the image again; the running version stays up during the build, then there is a short pause |
 | `POST .../export`, `GET .../exports/{id}` | start an export; see when it is ready |
 | `GET /v1/usage?since=` | totals per rental; pass the returned `until` as the next `since` |
 
@@ -120,6 +126,17 @@ and change. Versions follow `.nvmrc`, `engines`, `.python-version`, `requires-py
 
 Apps and builds reach the internet only on ports 80 and 443. A database elsewhere on another port (5432, 3306, 27017 ...) and mail servers do not work: use the
 database of the plan, and a mail service with an HTTPS API.
+
+**A ready image** instead of a repository: from a public registry, for linux/amd64, at most 2 GB unpacked, running without administrator rights.
+
+**WebSocket** works, also for hours without a word. But a connection ends when a new version takes over, when the app is restarted and when the server is maintained, and a
+sleeping app answers the first attempt with 503 and `Retry-After`. So a game client must connect again by itself: after a close or an error wait 2 seconds, then try again.
+Send a small message every 30 seconds too: this server cuts no quiet connection, but a proxy or a network on the way may.
+
+**Cookies**: other students' sites share the domain. Give a login cookie a name that starts with `__Host-` (with `Secure` and `Path=/`), so that no other site can set it.
+
+**Faster builds** with your own Dockerfile: put `ARG npm_config_registry`, `ARG PIP_INDEX_URL PIP_TRUSTED_HOST` or `ARG GOPROXY` after `FROM`, and packages come from the
+cache of the platform. Elsewhere these lines change nothing.
 
 The app must listen on 0.0.0.0 and the port in `PORT` (8080), run as any user (it gets uid 10001) and write only to `/tmp` and `/data`. With a
 database, `DATABASE_URL` is set. Environment variables exist at run time, not during the build. `templates/static-site` is an example with its own
@@ -146,6 +163,7 @@ A pull request runs the short ones. `cluster` in GitHub Actions runs the long on
 - A site cannot be opened to the internet from here. `exposure: public` is only a mark, and it is locked by default.
 - In the sandbox, static sites, Flask, Node.js and Go have been built. The other kinds were built only outside it (`test:stacks`).
 - One machine, no cluster. When it is down, all apps are down.
+- Packages for Java, PHP, pnpm and newer Yarn are not in the build cache, and Dockerfiles of students use it for packages only with an `ARG` line.
 - Upload of a zip file instead of a Git address is an idea, not code. Private repositories are not supported.
 - Visitors of a student's app cannot sign in with the platform's account.
 
@@ -157,6 +175,8 @@ In that virtual machine (Debian 13, a processor without AVX2, everything in gVis
 | --- | --- |
 | Memory of an idle app, sandbox included | static site 35 MiB, Express 45 MiB, Flask 78 MiB |
 | Waking a sleeping app | 9 to 11 s from the first visit to the page (Go app) |
+| Building the same project again with the packages in the cache (in k3d on a laptop) | Flask 26 s instead of 58, Express 28 s instead of 48 |
+| A WebSocket or an event stream without a single byte | still open after 45 minutes (then the test ended) |
 | Pause when a new version takes over | a few seconds, with a page that says so |
 | 600 sites that exist but do not run (in k3d) | k3s uses about 1.1 GiB of memory; one pass of the controller over all of them takes 6 s |
 | Empty installation | about 1.6 GiB of memory with k3s and all our services |

@@ -75,6 +75,9 @@ const USER = '# The platform runs every app as this user, with a read-only file 
 /** @param {string[]} packages */
 const apt = (packages) => (packages.length ? [`RUN apt-get update && apt-get install -y --no-install-recommends ${packages.join(' ')} && rm -rf /var/lib/apt/lists/*`] : []);
 
+/** The platform fills these in with its own cache of the packages; anywhere else they stay unset and change nothing. @param {string} names */
+const cache = (names) => `ARG ${names}`;
+
 /** @param {string} notFound */
 const nginxConf = (notFound) => `worker_processes 1;
 pid /tmp/nginx.pid;
@@ -155,7 +158,8 @@ function node(c) {
   } else if (lock === 'yarn.lock') {
     install = lockText.includes('__metadata:')
       ? 'npm install -g --force corepack && corepack enable && yarn install'
-      : '(command -v yarn || npm install -g yarn) && yarn install';
+      // This lock file holds full addresses, so the cache has to be written into them. The checksums beside them stay and are still checked.
+      : '(command -v yarn || npm install -g yarn) && if [ -n "$npm_config_registry" ]; then sed -i -E "s#https://registry[.](yarnpkg[.]com|npmjs[.]org)/#$npm_config_registry#" yarn.lock; fi && yarn install';
   }
   if (!lock) c.notes.push('There is no lock file, so every build may pick newer packages. Commit package-lock.json to avoid surprises.');
 
@@ -227,6 +231,7 @@ function node(c) {
     ...apt(packages),
     'ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NEXT_TELEMETRY_DISABLED=1 ASTRO_TELEMETRY_DISABLED=1',
     'COPY . .',
+    cache('npm_config_registry'),
     `RUN ${install}`,
     ...(build ? ['RUN npm run build'] : []),
   ];
@@ -343,6 +348,7 @@ function python(c) {
       ...apt([...new Set(packages)]),
       'ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore',
       'COPY . .',
+      cache('PIP_INDEX_URL PIP_TRUSTED_HOST UV_DEFAULT_INDEX'),
       ...install.map((i) => `RUN ${i}`),
       ...after,
       'ENV HOME=/tmp MPLCONFIGDIR=/tmp/matplotlib',
@@ -368,6 +374,7 @@ function go(c) {
       'FROM docker.io/library/golang:1.26-bookworm AS build',
       'WORKDIR /src',
       'COPY . .',
+      cache('GOPROXY'),
       `RUN CGO_ENABLED=0 go build ${has(c.dir, 'vendor/modules.txt') ? '' : '-mod=mod '}-o /out/server ${mains[0] === '.' ? '.' : `./${mains[0]}`}`,
       '',
       'FROM docker.io/library/debian:bookworm-slim',

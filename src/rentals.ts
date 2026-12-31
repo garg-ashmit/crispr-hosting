@@ -1,7 +1,7 @@
 import type { TemplateSettings } from './config.js';
 import { type Kube, type KubeObject, objectPath, pathFor } from './kube/client.js';
 import { type AppEnv, InvalidInput, type Plan, type RentalState, type Spec, checkEnvSize } from './model.js';
-import type { Build, Export, Store } from './store.js';
+import type { Build, Export, Restore, Store } from './store.js';
 import {
   type DesiredState, type RentalRecord, LABEL, MANAGER, NAME, RECORD_ANNOTATION,
   appHost, dataVolumeClaim, deployment, hasRoute, imageOf, ingress, limitRange, namespaceName, namespaceObject, namespacedObjects, resourceQuota, secret, shouldRun,
@@ -42,7 +42,7 @@ interface DeploymentObj extends KubeObject {
   status?: { observedGeneration?: number; updatedReplicas?: number; availableReplicas?: number; conditions?: { type: string; status: string; reason?: string }[] };
 }
 interface PodObj extends KubeObject {
-  status?: { conditions?: { type: string; status: string; reason?: string }[]; containerStatuses?: { state?: { waiting?: { reason?: string }; terminated?: { reason?: string } }; restartCount?: number }[] };
+  status?: { conditions?: { type: string; status: string; reason?: string }[]; containerStatuses?: { state?: { waiting?: { reason?: string }; terminated?: { reason?: string } }; lastState?: { terminated?: { message?: string } }; restartCount?: number }[] };
 }
 
 /** Container waiting reasons that will not fix themselves, with what the student should read. */
@@ -65,6 +65,7 @@ export interface Parts {
   registry?: { prune(repository: string, keep?: string[]): Promise<void> };
   studentDb?: { provision(rentalId: string): Promise<AppEnv>; drop(rentalId: string): Promise<void>; allowLogin(rentalId: string): Promise<void> };
   exports?: { start(r: RentalRecord, commit?: string): Promise<Export>; removeAll(rentalId: string): Promise<void> };
+  restores?: { start(r: RentalRecord, x: Restore): Promise<void> };
   /** Takes a last usage sample before pods disappear. */
   sample?: (r: RentalRecord) => Promise<void>;
 }
@@ -74,6 +75,8 @@ export interface Limits {
   maxApps: number;
   /** Sites may be marked as visible on the internet. The mark opens nothing: there is no such route in this service. */
   publicExposure?: boolean;
+  /** Only for tests: spec.image runs as it is, neither copied nor measured. */
+  directImages?: boolean;
 }
 
 export const EXPOSURE_LOCKED = 'Sites cannot be opened to the internet yet. They are visible on the campus network.';
@@ -180,12 +183,26 @@ export class Rentals {
     return view;
   }
 
+  /** The copy a new app is to be filled from; undefined when there is nothing (more) to do. Decided before anything changes. */
+  private async checkRestore(rentalId: string, ownerSub: string, from: string, old: RentalRecord | undefined): Promise<Export | undefined> {
+    const before = await this.store.restore(rentalId);
+    // The same request again. Only a failed try is repeated: afterwards the app has newer data.
+    if (old && before?.export_id === from && before.state !== 'failed') return undefined;
+    const x = await this.store.exportById(from);
+    if (!x || x.owner_sub !== ownerSub || (x.state !== 'ready' && x.state !== 'empty')) throw new Conflict('copy_unavailable', 'This copy does not exist any more');
+    if (x.state === 'empty') return undefined;
+    if (old && before?.export_id !== from) throw new Conflict('not_new', 'Only a new app can be filled from a copy');
+    if (!this.parts.restores) throw new Conflict('exports_unavailable', 'The storage for copies is not configured on this server');
+    return x;
+  }
+
   /** PUT: create, or update plan and spec. Keeps a suspended rental suspended. */
-  put(rentalId: string, ownerSub: string, plan: Plan, spec: Spec, env: AppEnv | undefined): Promise<RentalView> {
+  put(rentalId: string, ownerSub: string, plan: Plan, spec: Spec, env: AppEnv | undefined, restoreFrom?: string): Promise<RentalView> {
     return this.store.withRental(rentalId, async () => {
       if (await this.store.getTombstone(rentalId)) throw new Conflict('rental_deleted', 'This rental was deleted');
       if (spec.exposure === 'public' && !this.limits.publicExposure) throw new Conflict('exposure_locked', EXPOSURE_LOCKED);
-      if (!spec.image && !this.parts.builds) throw new InvalidInput('building from git is not configured on this server');
+      const direct = !!spec.image && !!this.limits.directImages;
+      if (!direct && !this.parts.builds) throw new InvalidInput('building from git and using images is not configured on this server');
       if ((plan.extra?.database_mib ?? 0) > 0 && !this.parts.studentDb) throw new InvalidInput('databases are not configured on this server');
       const existing = await this.load(rentalId);
       if (existing?.ns.status?.phase === 'Terminating') throw new Conflict('deleting', 'This rental is being deleted');
@@ -193,7 +210,8 @@ export class Rentals {
       if (old && old.owner_sub !== ownerSub) throw new Conflict('owner_mismatch', 'owner_sub differs from the rental owner');
       if (old && old.plan.storage_gib !== plan.storage_gib) throw new Conflict('storage_change', 'Changing the storage size of an existing rental is not supported yet');
       if (!old && (await this.all()).length >= this.limits.maxApps) throw new Conflict('server_full', 'There is no room for another app right now. Try again later');
-      const build = !spec.image && (await this.needsBuild(rentalId, spec));
+      const copy = restoreFrom && (await this.checkRestore(rentalId, ownerSub, restoreFrom, old));
+      const build = !direct && (await this.needsBuild(rentalId, spec));
       if (build) await this.checkBuilds(rentalId);
       await this.claim(spec.app, rentalId);
       const ts = this.now().toISOString();
@@ -210,9 +228,14 @@ export class Rentals {
         started_at: old?.started_at ?? ts,
         // Pods read their environment only at start.
         ...(env && old ? { rollout: ts } : {}),
+        ...(direct ? { built_image: spec.image! } : {}),
+        ...(copy ? { restoring: true } : {}),
       };
+      // Before the namespace: if this is interrupted, the same request again continues.
+      const restore = copy && (await this.store.newRestore(rentalId, copy.id));
       await this.reconcile(record, env);
       await this.release(rentalId, spec.app);
+      if (restore) await this.parts.restores!.start(record, restore);
       if (build) await this.queue(rentalId, spec);
       return this.announce(record);
     });
@@ -224,16 +247,15 @@ export class Rentals {
   }
 
   private async queue(rentalId: string, spec: Spec): Promise<string> {
-    const { id, replaced } = await this.store.queueBuild(rentalId, spec.git_url!, spec.git_ref, spec.root_dir);
+    const { id, replaced } = await this.store.queueBuild(rentalId, spec.image ? { image: spec.image } : { git_url: spec.git_url, git_ref: spec.git_ref, root_dir: spec.root_dir });
     for (const old of replaced) await this.parts.builds!.removeJob(old);
     return id;
   }
 
-  /** Builds the newest commit of the same source. The running version stays up during the build, and for good when the build fails. */
+  /** Builds the newest commit of the same source, or fetches the image again. The running version stays up during the build, and for good when the build fails. */
   rebuild(rentalId: string): Promise<Build> {
     return this.store.withRental(rentalId, async () => {
       const record = await this.live(rentalId);
-      if (!record.spec.git_url || record.spec.image) throw new Conflict('no_source', 'This app is not built from a repository');
       if (!this.parts.builds) throw new Conflict('builds_unavailable', 'Building from git is not configured on this server');
       const last = await this.store.latestBuild(rentalId);
       // Pressing the button twice must not start over; a build that already fetched the code would miss a newer commit, so that one is replaced.
@@ -248,7 +270,8 @@ export class Rentals {
   /** A repeated PUT does not build again; a new source, or a retry after a failure, does. */
   private async needsBuild(rentalId: string, spec: Spec): Promise<boolean> {
     const last = await this.store.latestBuild(rentalId);
-    return !last || last.state === 'failed' || last.git_url !== spec.git_url || last.git_ref !== (spec.git_ref ?? null) || last.root_dir !== (spec.root_dir ?? null);
+    if (!last || last.state === 'failed' || last.source_image !== (spec.image ?? null)) return true;
+    return !spec.image && (last.git_url !== spec.git_url || last.git_ref !== (spec.git_ref ?? null) || last.root_dir !== (spec.root_dir ?? null));
   }
 
   /** Called by the controller when an image is pushed. */
@@ -267,6 +290,17 @@ export class Rentals {
       const keep = (await this.store.builds(build.rental_id)).filter((b) => b.state === 'succeeded').slice(0, KEEP_IMAGES).map((b) => b.id);
       // Old images only waste disk; a registry hiccup must not fail the deploy. The next build prunes again.
       await this.parts.registry?.prune(repository(build.rental_id), keep).catch(() => undefined);
+      await this.announce(record);
+    });
+  }
+
+  /** Called by the controller when files and database are there. */
+  restored(rentalId: string): Promise<void> {
+    return this.store.withRental(rentalId, async () => {
+      const existing = await this.load(rentalId);
+      if (!existing || existing.ns.status?.phase === 'Terminating' || !existing.record.restoring) return;
+      const { restoring: _, ...record } = existing.record;
+      await this.reconcile(record);
       await this.announce(record);
     });
   }
@@ -371,6 +405,7 @@ export class Rentals {
   startExport(rentalId: string): Promise<Export> {
     return this.store.withRental(rentalId, async () => {
       const record = await this.live(rentalId);
+      if (record.restoring) throw new Conflict('restoring', 'The data of this app is still being put back');
       if (record.plan.storage_gib === 0 && !record.has_database) return this.store.emptyExport(rentalId, record.owner_sub, 'This app has no stored data.');
       if (!this.parts.exports) throw new Conflict('exports_unavailable', 'Exports are not configured on this server');
       if (record.has_database) await this.parts.studentDb?.allowLogin(rentalId);
@@ -449,6 +484,7 @@ export class Rentals {
     if (!found || found.ns.status?.phase === 'Terminating' || found.record.spec.app !== app) return 'unknown';
     const { record } = found;
     if (record.desired === 'suspended') return 'stopped';
+    if (record.restoring) return (await this.view(record)).state === 'failed' ? 'broken' : 'starting';
     if (!imageOf(record)) return (await this.store.latestBuild(record.rental_id))?.state === 'failed' ? 'build_failed' : 'building';
     // A first start, a new version taking over, or a crash: the ingress controller has no route to a pod that answers.
     if (record.swapping) await this.finishStart(record.rental_id);
@@ -514,6 +550,17 @@ export class Rentals {
     });
   }
 
+  /** Why it crashes, when its last output says so. The output decides only between our own texts: it is never shown here. */
+  private async crashReason(record: RentalRecord, pod: PodObj): Promise<string | undefined> {
+    const base = `${pathFor('v1', 'Pod', namespaceName(this.t, record.rental_id), pod.metadata.name)}/log?container=app&tailLines=50&limitBytes=16384`;
+    const said = [...(pod.status?.containerStatuses ?? []).map((c) => c.lastState?.terminated?.message ?? ''), (await this.kube.text(`${base}&previous=true`)) || (await this.kube.text(base)) || ''].join('\n');
+    const rights = /permission denied(?! (for|to) )|operation not permitted|\bEACCES\b|\bEPERM\b|\b(as|be) (root|superuser)\b|root privileges/i.test(said);
+    const readOnly = /read-only file ?system|\bEROFS\b/i.test(said);
+    if (!rights && !readOnly) return undefined;
+    if (record.spec.image) return 'This image needs administrator rights, which apps do not have here. Use a variant that runs without them (often called "unprivileged" or "rootless"), on a port above 1023, and that writes only to /data and /tmp.';
+    return readOnly ? 'The app writes to a folder that is read-only here. Only /data and /tmp can be written. Check its logs.' : 'The app needs administrator rights, which apps do not have here. Use a port above 1023, and write only to /data and /tmp. Check its logs.';
+  }
+
   private shape(record: RentalRecord, state: RentalState, message: string): RentalView {
     return {
       rental_id: record.rental_id,
@@ -529,11 +576,14 @@ export class Rentals {
   private async view(record: RentalRecord): Promise<RentalView> {
     const view = (state: RentalState, message: string): RentalView => this.shape(record, state, message);
     if (record.desired === 'suspended') return view('suspended', record.suspend_reason ?? 'The app is stopped. Its data is kept.');
+    const restore = record.restoring && (await this.store.restore(record.rental_id));
+    if (restore && restore.state === 'failed') return view('failed', restore.message);
     if (!imageOf(record)) {
       const build = await this.store.latestBuild(record.rental_id);
-      if (build?.state === 'failed') return view('failed', `The build failed. ${build.message}`);
-      return view('pending', 'The app is being built.');
+      if (build?.state === 'failed') return view('failed', record.spec.image ? build.message : `The build failed. ${build.message}`);
+      return view('pending', record.spec.image ? 'The image is being fetched.' : 'The app is being built.');
     }
+    if (record.restoring) return view('pending', 'Your files and database are being put back.');
     // For the student both are "running": the app answers at its address. Usage counts only the seconds it really runs.
     if (record.idle === 'asleep') return view('running', 'The app is asleep because nobody visited it. The next visit starts it. Background work is paused until then.');
     const nsName = namespaceName(this.t, record.rental_id);
@@ -546,7 +596,7 @@ export class Rentals {
     for (const pod of pods) {
       for (const c of pod.status?.containerStatuses ?? []) {
         const reason = c.state?.waiting?.reason;
-        if (reason && FAILURES[reason]) return view('failed', FAILURES[reason]);
+        if (reason && FAILURES[reason]) return view('failed', (await this.crashReason(record, pod)) ?? FAILURES[reason]);
       }
     }
     if (dep?.status?.conditions?.some((c) => c.type === 'Progressing' && c.status === 'False' && c.reason === 'ProgressDeadlineExceeded')) {

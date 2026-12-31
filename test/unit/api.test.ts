@@ -6,10 +6,12 @@ import type { FastifyInstance } from 'fastify';
 import { buildApp, keysReadable } from '../../src/app.js';
 import { registerRentalApi } from '../../src/api.js';
 import { pathFor } from '../../src/kube/client.js';
+import { parseImage } from '../../src/model.js';
 import { Rentals } from '../../src/rentals.js';
+import { type PodStats, liveUsage } from '../../src/usage.js';
 import { FakeKube } from './fake-kube.js';
 import type { Store } from '../../src/store.js';
-import { freshStore, plan, settings } from './helpers.js';
+import { direct, freshStore, plan, settings } from './helpers.js';
 
 const ISSUER = 'https://one.test';
 let privateKey: CryptoKey;
@@ -32,6 +34,7 @@ const token = (claims: Record<string, unknown> = {}, aud = 'urn:crisper:rental')
     .setProtectedHeader({ alg: 'ES256', kid: 'k1' }).setIssuer(ISSUER).setAudience(aud).setIssuedAt().setExpirationTime('5m').sign(privateKey);
 
 let kube: FakeKube;
+let stats: PodStats[] = [];
 let app: FastifyInstance;
 let auth: { authorization: string };
 
@@ -40,13 +43,13 @@ beforeEach(async () => {
   app = buildApp({
     logLevel: 'silent',
     checks: { kubernetes: () => kube.ping() },
-    api: (a) => registerRentalApi(a, { rentals: new Rentals(kube, settings, store, { builds: { removeJob: async () => undefined, log: async () => 'building...' } }), keys, issuer: ISSUER, audience: 'urn:crisper:rental', allowedClients: ['rental-service'], store, maxProcesses: 1024 }),
+    api: (a) => registerRentalApi(a, { rentals: new Rentals(kube, settings, store, { builds: { removeJob: async () => undefined, log: async () => 'building...' } }, undefined, direct), keys, issuer: ISSUER, audience: 'urn:crisper:rental', allowedClients: ['rental-service'], store, maxProcesses: 1024, capacity: async () => ({ state: 'normal', used: 0, total: 1 }), usageNow: async (r) => liveUsage(settings, r, stats) }),
   });
   auth = { authorization: `Bearer ${await token()}` };
 });
 
 const owner = randomUUID();
-const body = (over: Record<string, unknown> = {}) => ({ owner_sub: owner, plan: plan(), spec: { app: 'my-app', image: 'registry.local/r/a:1', env: { SECRET_KEY: 's3cret' } }, ...over });
+const body = (over: Record<string, unknown> = {}) => ({ owner_sub: owner, plan: plan(), spec: { app: 'my-app', image: 'registry.example.org/r/a:1', env: { SECRET_KEY: 's3cret' } }, ...over });
 
 async function put(id: string, b: unknown = body()) {
   return app.inject({ method: 'PUT', url: `/v1/rentals/${id}`, headers: auth, payload: b as object });
@@ -85,6 +88,12 @@ it('readiness notices a wrong address of the sign-in keys, and does not depend o
   s.close();
 });
 
+it('writes out the full address of an image', () => {
+  const d = `sha256:${'a'.repeat(64)}`;
+  expect(['nginx', 'nginx:1.29', 'me/app', 'docker.io/nginx', 'index.docker.io/me/app:V1_x', 'ghcr.io/me/sub/app:1', 'ghcr.io:443/me/app:1', `quay.io/me/app:1@${d}`, 'registry.gitlab.com/a/b/c__d-e.f'].map(parseImage)).toEqual([
+    'docker.io/library/nginx:latest', 'docker.io/library/nginx:1.29', 'docker.io/me/app:latest', 'docker.io/library/nginx:latest', 'docker.io/me/app:V1_x', 'ghcr.io/me/sub/app:1', 'ghcr.io/me/app:1', `quay.io/me/app@${d}`, 'registry.gitlab.com/a/b/c__d-e.f:latest']);
+});
+
 it('"delete permanently" is ?permanent=true and nothing else', async () => {
   const seen: boolean[] = [];
   const real = Rentals.prototype.delete;
@@ -110,6 +119,23 @@ describe('visible on the internet', () => {
     expect((await put(id, spec('campus'))).statusCode).toBe(202);
     expect((await put(id, spec('public'))).statusCode).toBe(409);
   });
+});
+
+it('tells the core how full the server is and how much of its plan an app uses', async () => {
+  expect((await app.inject({ url: '/v1/capacity' })).statusCode).toBe(401);
+  expect((await app.inject({ url: '/v1/capacity', headers: auth })).json()).toEqual({ state: 'normal', used: 0, total: 1 });
+  const id = randomUUID();
+  const usage = async (of = id) => (await app.inject({ url: `/v1/rentals/${of}/usage`, headers: auth })).json();
+  expect((await usage()).code).toBe('unknown_rental');
+  await put(id);
+  expect(await usage()).toEqual({ state: 'running', cpu_percent: null, memory_percent: null }); // no numbers yet
+  const pod = (name: string, namespace = `rental-${id}`) => ({ podRef: { name, namespace, uid: name }, cpu: { usageNanoCores: 125e6 }, memory: { workingSetBytes: 64 * 1024 ** 2 } });
+  stats = [pod('app-1'), pod('export-1'), pod('app-1', 'rental-other')];
+  expect(await usage()).toEqual({ state: 'running', cpu_percent: 25, memory_percent: 25 }); // of 500m and 256 MiB
+  stats[0]!.cpu = { usageNanoCores: 520e6 }; // a moment above the limit
+  expect((await usage()).cpu_percent).toBe(100);
+  await app.inject({ method: 'POST', url: `/v1/rentals/${id}/suspend`, headers: auth });
+  expect(await usage()).toEqual({ state: 'paused', cpu_percent: null, memory_percent: null });
 });
 
 describe('service authentication', () => {
@@ -220,13 +246,13 @@ describe('environment, restart, logs, builds', () => {
   it('a PUT with env removes variables that are no longer listed', async () => {
     const id = randomUUID();
     await put(id);
-    await put(id, body({ spec: { app: 'my-app', image: 'registry.local/r/a:1', env: { OTHER: 'x' } } }));
+    await put(id, body({ spec: { app: 'my-app', image: 'registry.example.org/r/a:1', env: { OTHER: 'x' } } }));
     expect(envOf(id)).toEqual({ OTHER: 'x' });
   });
 
   it('refuses a patch that would make the environment too large, and changes nothing', async () => {
     const id = randomUUID();
-    await put(id, body({ spec: { app: 'my-app', image: 'registry.local/r/a:1', env: { A: 'x'.repeat(40_000) } } }));
+    await put(id, body({ spec: { app: 'my-app', image: 'registry.example.org/r/a:1', env: { A: 'x'.repeat(40_000) } } }));
     expect((await call('PATCH', id, 'env', { set: { B: 'x'.repeat(40_000) } })).statusCode).toBe(400);
     expect(Object.keys(envOf(id))).toEqual(['A']);
     for (const bad of [{}, { set: { PORT: '1' } }, { set: { A: '1' }, unset: ['A'] }, { unset: 'A' }]) expect((await call('PATCH', id, 'env', bad)).statusCode).toBe(400);
@@ -301,7 +327,7 @@ describe('conflicts and validation', () => {
   it('releases the old name when the app is renamed', async () => {
     const id = randomUUID();
     await put(id);
-    await put(id, body({ spec: { app: 'renamed', image: 'registry.local/r/a:1' } }));
+    await put(id, body({ spec: { app: 'renamed', image: 'registry.example.org/r/a:1' } }));
     expect((await put(randomUUID())).statusCode).toBe(202); // my-app is free again
   });
 
@@ -309,6 +335,10 @@ describe('conflicts and validation', () => {
     ['bad rental id', 'not-a-uuid', body()],
     ['bad owner', null, body({ owner_sub: 'alice' })],
     ['reserved app name', null, body({ spec: { app: 'admin', image: 'x/y:1' } })],
+    ...['one', 'minecraft', 'sign-in', 'staff'].map((app) => [`the name ${app}, which looks official`, null, body({ spec: { app, image: 'x/y:1' } })] as [string, null, object]),
+    ...['registry.hosting.internal/rentals/a@sha256:' + 'a'.repeat(64), 'zot.hosting-registry.svc:5000/rentals/a:1', '10.43.0.50:5000/rentals/a:1', '10.43.0.50/rentals/a:1', '127.1/a:1', '0x7f.1/a:1',
+      'localhost/a:1', 'localhost:5000/a:1', 'registry.hosting.internal./a:1', 'REGISTRY.hosting.internal/a:1', 'registry.hosting.internal:443/a:1', 'ghcr.io:8443/a/b:1', 'https://ghcr.io/a/b', 'a b', '--help', 'x/y:1 --flag', 'x//y', '../y', 'x/y:', 'x/y@sha256:12', '']
+      .map((image) => [`image ${JSON.stringify(image)}`, null, body({ spec: { app: 'my-app', image } })] as [string, null, object]),
     ['uppercase app name', null, body({ spec: { app: 'MyApp', image: 'x/y:1' } })],
     ['no source', null, body({ spec: { app: 'my-app' } })],
     ['shell in git url', null, body({ spec: { app: 'my-app', git_url: 'https://x/$(id).git' } })],
@@ -320,6 +350,7 @@ describe('conflicts and validation', () => {
     ['database without a database server', null, body({ plan: plan({ extra: { database_mib: 100 } }) })],
     ['privileged port', null, body({ spec: { app: 'my-app', image: 'x/y:1', port: 80 } })],
     ['PORT override', null, body({ spec: { app: 'my-app', image: 'x/y:1', env: { PORT: '1' } } })],
+    ['a copy that is no id', null, body({ restore_from: '../x' })],
     ['zero cpu', null, body({ plan: plan({ cpu_millicores: 0 }) })],
   ])('refuses %s with 400 problem+json', async (_name, id, b) => {
     const r = await app.inject({ method: 'PUT', url: `/v1/rentals/${id ?? randomUUID()}`, headers: auth, payload: b as object });

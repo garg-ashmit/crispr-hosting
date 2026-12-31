@@ -41,7 +41,7 @@ describe.runIf(existsSync(`${portal}/src/backends/http.ts`))('portal and hosting
     const rentals = new Rentals(kube, settings, store, { builds: { removeJob: async () => undefined, log: async () => 'building...' } });
     app = buildApp({
       logLevel: 'silent', checks: {},
-      api: (a) => registerRentalApi(a, { rentals, keys, issuer: 'https://one.test', audience: 'urn:crisper:rental', allowedClients: ['rental-service'], store, maxProcesses: 1024 }),
+      api: (a) => registerRentalApi(a, { rentals, keys, issuer: 'https://one.test', audience: 'urn:crisper:rental', allowedClients: ['rental-service'], store, maxProcesses: 1024, capacity: async () => ({ state: 'normal', used: 0, total: 1 }), usageNow: async () => ({ state: 'paused', cpu_percent: null, memory_percent: null }) }),
     });
     const url = await app.listen({ host: '127.0.0.1', port: 0 });
     backend = (await load('src/backends/http.ts')).createHttpBackend('hosting', url, async () => token);
