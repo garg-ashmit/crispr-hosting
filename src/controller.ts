@@ -8,6 +8,7 @@ import type { Restores } from './restores.js';
 import type { Reading, Store } from './store.js';
 import type { StudentDb } from './student-db.js';
 import type { RentalRecord } from './template.js';
+import type { Updates } from './updates.js';
 
 interface Log {
   info(o: object, msg: string): void;
@@ -21,6 +22,7 @@ export interface ControllerDeps {
   builds?: Builds | undefined;
   exports?: Exports | undefined;
   restores?: Restores | undefined;
+  updates?: Updates | undefined;
   studentDb?: StudentDb | undefined;
   readUsage: (rentals: RentalRecord[]) => Promise<Reading[]>;
   usage: UsageSettings;
@@ -70,6 +72,7 @@ export class Controller {
       let all: RentalRecord[] = [];
       await this.part('list', async () => { all = await d.rentals.all(); });
       for (const r of all) await this.part('sync', () => d.rentals.sync(r));
+      await this.part('updates', async () => d.updates?.step(all, d.rentals, now, (e, rental_id) => this.fail('updates', e, { rental_id })));
       const nap = d.idleSleep;
       if (nap?.minutes && now - this.lastIdle >= 30_000) {
         this.lastIdle = now;

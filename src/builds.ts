@@ -16,13 +16,19 @@ const jobName = (id: string): string => `build-${id}`;
 export const repository = (rentalId: string): string => `rentals/${rentalId}`;
 
 /** Student values arrive only as environment variables, never as script text. */
-const CLONE = `set -eu
+export const CLONE = `set -eu
 git init -q /src/clone
 cd /src/clone
 git remote add origin "$GIT_URL"
-echo "Fetching $GIT_URL ($GIT_REF)"
-git fetch -q --depth 1 origin "$GIT_REF"
-git checkout -q FETCH_HEAD
+echo "Fetching $GIT_URL (\${GIT_COMMIT:-$GIT_REF})"
+if [ -n "$GIT_COMMIT" ]; then
+  # Not every server gives a single commit.
+  git fetch -q --depth 1 origin "$GIT_COMMIT" || git fetch -q --depth 50 origin "$GIT_REF"
+  git checkout -q "$GIT_COMMIT"
+else
+  git fetch -q --depth 1 origin "$GIT_REF"
+  git checkout -q FETCH_HEAD
+fi
 commit=$(git rev-parse HEAD)
 echo "Commit $commit"
 rm -rf .git
@@ -91,7 +97,7 @@ const DETECT = readFileSync(new URL('./detector.js', import.meta.url), 'utf8');
  * A ready image takes the same way without the build: fetched and measured in the sandbox, which reaches no private address, then pushed. So the node
  * downloads only from our own registry, and the app keeps the same image when the public one changes or disappears.
  */
-export function buildJob(b: BuildSettings, reg: RegistrySettings, build: Pick<Build, 'id' | 'rental_id' | 'git_url' | 'git_ref' | 'root_dir'> & { source_image?: string | null }): KubeObject {
+export function buildJob(b: BuildSettings, reg: RegistrySettings, build: Pick<Build, 'id' | 'rental_id' | 'git_url' | 'git_ref' | 'root_dir'> & { source_image?: string | null; commit_sha?: string | null }): KubeObject {
   const labels = { [LABEL.managedBy]: MANAGER, [LABEL.rental]: build.rental_id, [BUILD_LABEL]: build.id, [LABEL.component]: 'build' };
   const small = { requests: { cpu: '100m', memory: '128Mi' }, limits: { cpu: '1', memory: '512Mi', 'ephemeral-storage': `${b.diskGib}Gi` } };
   const locked = { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] }, seccompProfile: { type: 'RuntimeDefault' } };
@@ -131,6 +137,7 @@ export function buildJob(b: BuildSettings, reg: RegistrySettings, build: Pick<Bu
               env: [
                 { name: 'GIT_URL', value: build.git_url },
                 { name: 'GIT_REF', value: build.git_ref ?? 'HEAD' },
+                { name: 'GIT_COMMIT', value: build.commit_sha ?? '' },
                 { name: 'ROOT_DIR', value: build.root_dir ?? '' },
                 { name: 'BUILDKIT_CONFIG', value: buildkitConfig(b) },
                 { name: 'GIT_TERMINAL_PROMPT', value: '0' },
@@ -244,7 +251,10 @@ export class Builds {
       if (build.state === 'queued') queued.push(build);
       else {
         try {
-          if (!(await this.finish(build, rentals))) running++;
+          if (!(await this.finish(build, rentals))) {
+            running++;
+            await this.noteStep(build);
+          }
         } catch (e) {
           running++;
           onError(e, build.id);
@@ -264,11 +274,19 @@ export class Builds {
     }
   }
 
+  /** For the page that shows how far it is. */
+  private async noteStep(build: Build): Promise<void> {
+    if (build.step === 'building') return;
+    const fetched = (await this.pod(build.id))?.status?.initContainerStatuses?.some((s) => (s.name === 'clone' || s.name === 'fetch') && s.state?.terminated?.exitCode === 0);
+    const step = fetched ? 'building' : 'downloading';
+    if (step !== build.step) await this.store.setBuildStep(build.id, step);
+  }
+
   /** true when the build is over. */
   private async finish(build: Build, rentals: Rentals): Promise<boolean> {
     const job = await this.kube.get<JobObj>(this.jobPath(build.id));
     if (!job) {
-      await this.store.finishBuild(build.id, { state: 'failed', message: 'The build was interrupted. Deploy again to retry.', log: '' });
+      await this.store.finishBuild(build.id, { state: 'failed', message: 'The build was interrupted. Deploy again to retry.', log: '', transient: true });
       return true;
     }
     const ended = job.status?.conditions?.find((c) => (c.type === 'Complete' || c.type === 'Failed') && c.status === 'True');
@@ -285,11 +303,19 @@ export class Builds {
       const image = `${this.reg.pullHost}/${repository(build.rental_id)}@${digest}`;
       await rentals.deployBuild(build, { image, commit: COMMIT.test(commit) ? commit : undefined, log });
     } else {
-      await this.store.finishBuild(build.id, { state: 'failed', message: failure(ended.reason, pod, done, !!build.source_image), log });
+      await this.store.finishBuild(build.id, { state: 'failed', message: failure(ended.reason, pod, done, !!build.source_image), log, transient: !ownFault(ended.reason, pod, done, !!build.commit_sha), ...(COMMIT.test(commit) ? { commit } : {}) });
     }
     await this.removeJob(build.id);
     return true;
   }
+}
+
+/** Whether the same commit would fail again. Not when our side was the reason, or when an automatic build could not fetch a commit that was there a minute before. */
+function ownFault(reason: string | undefined, pod: PodObj | undefined, done: (name: string) => Terminated | undefined, knownCommit: boolean): boolean {
+  if (reason === 'DeadlineExceeded' || pod?.status?.reason === 'Evicted') return true;
+  const clone = done('clone');
+  if (clone && clone.exitCode !== 0) return clone.exitCode === 3 || !knownCommit;
+  return ['detect', 'fetch', 'build'].some((n) => !!done(n)?.exitCode);
 }
 
 function failure(reason: string | undefined, pod: PodObj | undefined, done: (name: string) => Terminated | undefined, ready: boolean): string {

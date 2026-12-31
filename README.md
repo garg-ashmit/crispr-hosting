@@ -69,6 +69,8 @@ App names are claimed atomically (a ConfigMap per name in `hosting-system`), so 
 | Cache | `deploy/cache.yaml` | nginx with at most 16 GB: base images from Docker Hub, packages of npm, pip and Go. Only builds reach it, and they cannot put anything into it. Without it they use the internet |
 | Detector | `src/detector.js` | Writes a Dockerfile for repositories without one. Runs inside the build pod and only reads student files |
 | Network gate | `networkGate` in `src/template.ts` | First step of every app, build and export pod: waits until the network policy is active, because k3s applies it a moment after the pod starts |
+| Automatic updates | `src/updates.ts` | Asks each repository about every 5 minutes for the newest commit of the branch (`git ls-remote`, up to 60 apps in one job of the build sandbox), because GitHub cannot reach a server on a campus network. A commit that has been the newest for a minute is built. A commit that failed is not tried again. A stopped app is not asked; a sleeping one is built but not woken |
+| New version | `Rentals.finishUpdate` | Starts beside the running one, which goes only when the new one has answered for 10 seconds. If it crashes or does not answer within 5 minutes, the old one stays |
 | Registry | `src/registry.ts`, `deploy/registry.yaml` | Zot. The builder pushes, nodes pull, the backend deletes. The last 3 images per app are kept |
 | Student databases | `src/student-db.ts`, `deploy/student-db.yaml` | One database and role per rental. Over its size: read-only; over twice its size: blocked |
 | Last copy | `src/exports.ts` | `/data`, a database dump and a note with the git address and commit as `.tar.zst`, at most 2 GB, without `node_modules` and the like. Sent through the backend to the `exports` bucket with a one-time token; deleted after 7 days |
@@ -94,16 +96,17 @@ Every call needs a bearer token of the platform's OpenID Connect provider: audie
 
 | | |
 | --- | --- |
-| `PUT /v1/rentals/{id}` | create or update: `owner_sub`, `plan`, `spec` = `{app, git_url, git_ref?, root_dir?, port?, env?, exposure?}` (or `image` instead of `git_url`), and for a new app `restore_from`: the `export_id` of a last copy of the same owner. `exposure`: `campus` (default) or `public`, which is locked: 409 `exposure_locked` |
+| `PUT /v1/rentals/{id}` | create or update: `owner_sub`, `plan`, `spec` = `{app, git_url, git_ref?, root_dir?, port?, env?, exposure?, auto_update?}` (or `image` instead of `git_url`), and for a new app `restore_from`: the `export_id` of a last copy of the same owner. `exposure`: `campus` (default) or `public`, which is locked: 409 `exposure_locked` |
 | `GET /v1/capabilities` | `{public_exposure, reason}`: whether `public` is accepted |
 | `GET /v1/capacity` | `{state: normal, busy or full, used, total}`: memory in MiB, promised to awake apps and available for apps |
 | `GET .../usage` | `{state: running or paused, cpu_percent, memory_percent}`: now, in percent of the plan; `null` while there are no numbers |
-| `GET /v1/rentals/{id}`, `DELETE` | state and address; remove everything. A finished last copy stays its 7 days; `DELETE ...?permanent=true` removes it too |
+| `PUT .../auto-update` | `{enabled}`: build every new commit of the branch by itself |
+| `GET /v1/rentals/{id}`, `DELETE` | state, address and `update` `{auto, phase, running_commit, updated_at, checked_at, failed}` (`phase`: `downloading`, `building`, `starting` or `null`; `failed`: `{commit, reason}` or `null`); remove everything. A finished last copy stays its 7 days; `DELETE ...?permanent=true` removes it too |
 | `POST .../suspend`, `.../resume`, `.../restart` | |
 | `PATCH .../env` | `{set: {NAME: "value"}, unset: ["NAME"]}` |
 | `GET .../logs?since=&tail=` | app output as text |
 | `GET .../builds`, `.../builds/{id}/log` | |
-| `POST .../builds` | deploy again (20 builds a day per app, then 429): build the newest commit, or fetch the image again; the running version stays up during the build, then there is a short pause |
+| `POST .../builds` | deploy again (20 builds a day per app, then 429): build the newest commit, or fetch the image again; the running version stays until the new one answers |
 | `POST .../export`, `GET .../exports/{id}` | start an export; see when it is ready |
 | `GET /v1/usage?since=` | totals per rental; pass the returned `until` as the next `since` |
 
@@ -131,7 +134,10 @@ database of the plan, and a mail service with an HTTPS API.
 
 **WebSocket** works, also for hours without a word. But a connection ends when a new version takes over, when the app is restarted and when the server is maintained, and a
 sleeping app answers the first attempt with 503 and `Retry-After`. So a game client must connect again by itself: after a close or an error wait 2 seconds, then try again.
-Send a small message every 30 seconds too: this server cuts no quiet connection, but a proxy or a network on the way may.
+Send a small message at least every 30 minutes too: this server cuts no quiet connection, but a proxy or a network on the way may.
+
+**Updates**: for some seconds the old and the new version run at the same time, with the same `/data` and the same database. An app that locks a file in `/data` for itself alone cannot be
+updated that way: the new version does not start and the old one stays. Stop such an app, update it and start it again.
 
 **Cookies**: other students' sites share the domain. Give a login cookie a name that starts with `__Host-` (with `Secure` and `Path=/`), so that no other site can set it.
 
@@ -177,7 +183,8 @@ In that virtual machine (Debian 13, a processor without AVX2, everything in gVis
 | Waking a sleeping app | 9 to 11 s from the first visit to the page (Go app) |
 | Building the same project again with the packages in the cache (in k3d on a laptop) | Flask 26 s instead of 58, Express 28 s instead of 48 |
 | A WebSocket or an event stream without a single byte | still open after 45 minutes (then the test ended) |
-| Pause when a new version takes over | a few seconds, with a page that says so |
+| New version on a server with room for both | no failed request (asked about 4 times a second, in k3d) |
+| The same without room, or after a restart | a pause of a few seconds, with a page that says so |
 | 600 sites that exist but do not run (in k3d) | k3s uses about 1.1 GiB of memory; one pass of the controller over all of them takes 6 s |
 | Empty installation | about 1.6 GiB of memory with k3s and all our services |
 

@@ -45,6 +45,11 @@ export interface RentalRecord {
   idle?: 'asleep' | 'waking';
   /** A new pod is taking over. The waker answers until it is ready. */
   swapping?: boolean;
+  /**
+   * A new version is starting beside the running one. When it answers, the old one goes; when it does not, `image` comes back.
+   * tight: they never run together, because there is no room for both, or because the app was asleep.
+   */
+  update?: { build: string; image: string; commit: string | null; at: string | null; since: string; tight?: boolean };
   /** Its files and database are being filled from a copy (restores.ts). It must not start before, or it would write into half of its data. */
   restoring?: boolean;
   /** The app's database and its Secret exist. */
@@ -104,18 +109,20 @@ const cpuRequest = (p: Plan): number => Math.max(10, Math.round(p.cpu_millicores
 
 export function resourceQuota(t: TemplateSettings, r: RentalRecord): KubeObject {
   const p = r.plan;
+  // While a new version starts beside the old one there are two app pods.
+  const apps = r.update && !r.update.tight ? 2 : 1;
   return {
     apiVersion: 'v1',
     kind: 'ResourceQuota',
     metadata: meta(r, namespaceName(t, r.rental_id), NAME.quota),
     spec: {
       hard: {
-        'requests.cpu': `${p.cpu_millicores + EXPORT_CPU}m`,
-        'limits.cpu': `${p.cpu_millicores + EXPORT_CPU}m`,
-        'requests.memory': `${p.memory_mib + exportMemory(p)}Mi`,
-        'limits.memory': `${p.memory_mib + exportMemory(p)}Mi`,
-        'requests.ephemeral-storage': `${(p.extra?.ephemeral_gib ?? 2) + exportDisk(p)}Gi`,
-        'limits.ephemeral-storage': `${(p.extra?.ephemeral_gib ?? 2) + exportDisk(p)}Gi`,
+        'requests.cpu': `${p.cpu_millicores * apps + EXPORT_CPU}m`,
+        'limits.cpu': `${p.cpu_millicores * apps + EXPORT_CPU}m`,
+        'requests.memory': `${p.memory_mib * apps + exportMemory(p)}Mi`,
+        'limits.memory': `${p.memory_mib * apps + exportMemory(p)}Mi`,
+        'requests.ephemeral-storage': `${(p.extra?.ephemeral_gib ?? 2) * apps + exportDisk(p)}Gi`,
+        'limits.ephemeral-storage': `${(p.extra?.ephemeral_gib ?? 2) * apps + exportDisk(p)}Gi`,
         'requests.storage': `${p.storage_gib}Gi`,
         persistentvolumeclaims: p.storage_gib > 0 ? '1' : '0',
         pods: String((p.extra?.max_pods ?? 3) + 1),
@@ -278,8 +285,8 @@ export function deployment(t: TemplateSettings, r: RentalRecord): KubeObject {
     metadata: meta(r, namespaceName(t, r.rental_id), NAME.app, { [LABEL.component]: 'app' }),
     spec: {
       replicas: shouldRun(r) ? 1 : 0,
-      // Recreate: the quota is sized for one pod and the volume is ReadWriteOnce.
-      strategy: { type: 'Recreate' },
+      // Recreate: the plan is for one pod. Only a new version may start beside the old one, which goes when the new one has answered for 10 seconds.
+      ...(r.update && !r.update.tight ? { strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } }, minReadySeconds: 10 } : { strategy: { type: 'Recreate' } }),
       revisionHistoryLimit: 2,
       progressDeadlineSeconds: 600,
       selector: { matchLabels: { [LABEL.rental]: r.rental_id, [LABEL.component]: 'app' } },

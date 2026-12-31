@@ -25,7 +25,10 @@ export class FakeKube implements Kube {
     this.calls.push(`apply ${obj.kind}/${obj.metadata.name}`);
     if (obj.metadata.namespace && !this.objects.has(pathFor('v1', 'Namespace', undefined, obj.metadata.namespace))) throw new Error(`namespace ${obj.metadata.namespace} not found`);
     const prev = this.objects.get(path);
-    this.objects.set(path, structuredClone({ ...obj, ...(prev?.status ? { status: prev.status } : {}) }));
+    const next = structuredClone({ ...obj, ...(prev?.status ? { status: prev.status } : {}) });
+    // Kubernetes counts the changes, so that a status can say which one it is about (observedGeneration).
+    if (obj.kind === 'Deployment') next.metadata.generation = Number(prev?.metadata.generation ?? 0) + (JSON.stringify(prev?.spec) === JSON.stringify(obj.spec) ? 0 : 1);
+    this.objects.set(path, next);
   }
 
   async create(obj: KubeObject): Promise<boolean> {

@@ -19,6 +19,7 @@ import { Exports } from '../../src/exports.js';
 import { HttpKube, KubeError, type KubeObject, pathFor } from '../../src/kube/client.js';
 import { Rentals } from '../../src/rentals.js';
 import { restoreJob } from '../../src/restores.js';
+import { checkJob } from '../../src/updates.js';
 import type { Store } from '../../src/store.js';
 import { ALWAYS_DENIED_V4, ALWAYS_DENIED_V6 } from '../../src/template.js';
 import { direct, freshStore, plan } from '../unit/helpers.js';
@@ -178,7 +179,20 @@ describe('lifecycle with the backend token', () => {
     await admin.patch(`${at}/status`, { status: { startTime: now, completionTime: now, succeeded: 1, conditions: [{ type: 'SuccessCriteriaMet', status: 'True', lastTransitionTime: now }, { type: 'Complete', status: 'True', lastTransitionTime: now }] } });
     await controller.tick();
     expect(await store.latestBuild(git)).toMatchObject({ state: 'succeeded', commit_sha: 'd'.repeat(40) });
-    expect((await admin.get<any>(pathFor('apps/v1', 'Deployment', `rental-${git}`, 'app'))).spec.template.spec.containers[0].image).toBe(`registry.hosting.internal/rentals/${git}@${digest}`);
+    const dep = pathFor('apps/v1', 'Deployment', `rental-${git}`, 'app');
+    const spec = async () => (await admin.get<any>(dep)).spec;
+    expect((await spec()).template.spec.containers[0].image).toBe(`registry.hosting.internal/rentals/${git}@${digest}`);
+    // A new version beside the old one, and back to the usual way: the API server accepts both changes.
+    const status = async () => admin.patch(`${dep}/status`, { status: { observedGeneration: (await admin.get<any>(dep)).metadata.generation, replicas: 1, readyReplicas: 1, updatedReplicas: 1, availableReplicas: 1 } });
+    await status();
+    await rentals.rebuild(git);
+    await store.pool.query("UPDATE builds SET state = 'running' WHERE rental_id = $1 AND state = 'queued'", [git]);
+    await rentals.deployBuild((await store.latestBuild(git))!, { image: 'x/y:2', commit: undefined, log: '' });
+    expect(await spec()).toMatchObject({ minReadySeconds: 10, strategy: { type: 'RollingUpdate', rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } } });
+    await status();
+    await rentals.sync(await rentals.record(git));
+    expect((await spec()).strategy).toEqual({ type: 'Recreate' });
+    expect((await spec()).template.spec.containers[0].image).toBe('x/y:2');
   });
 });
 
@@ -249,6 +263,7 @@ describe('guards apply to everybody, admins included', () => {
     const builder = (s: any) => s.initContainers.find((c: any) => c.name === 'build');
     const pod = podFrom(buildJob(cfg.build!, cfg.registry!, { id: randomUUID(), rental_id: id, git_url: 'https://g/x', git_ref: null, root_dir: null }), 'b');
     expect(await tryPod(pod, () => undefined)).toBe(true);
+    expect(await tryPod(podFrom(checkJob(cfg.build!, [await rentals.record(id)]), 'c'), () => undefined)).toBe(true);
     const ready = podFrom(buildJob(cfg.build!, cfg.registry!, { id: randomUUID(), rental_id: id, git_url: '', git_ref: null, root_dir: null, source_image: 'docker.io/a/b:1' }), 'i');
     expect(await tryPod(ready, () => undefined)).toBe(true);
     await refused(tryPod(ready, (s) => { s.initContainers.find((c: any) => c.name === 'fetch').volumeMounts.push({ name: 'auth', mountPath: '/auth' }); }), /build/);

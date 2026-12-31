@@ -6,6 +6,7 @@ import {
   type DesiredState, type RentalRecord, LABEL, MANAGER, NAME, RECORD_ANNOTATION,
   appHost, dataVolumeClaim, deployment, hasRoute, imageOf, ingress, limitRange, namespaceName, namespaceObject, namespacedObjects, resourceQuota, secret, shouldRun,
 } from './template.js';
+import { sourceKey } from './updates.js';
 import type { WakeResult } from './waker.js';
 
 export class NotFound extends Error {}
@@ -32,6 +33,19 @@ export interface RentalView {
   created_at: string;
   updated_at: string;
   endpoints: { kind: 'https'; url: string }[];
+  /** Only in GET and PUT .../auto-update. */
+  update?: UpdateView;
+}
+
+/** The version that runs, and the one that is coming. */
+export interface UpdateView {
+  auto: boolean;
+  phase: null | 'downloading' | 'building' | 'starting';
+  running_commit: string | null;
+  updated_at: string | null;
+  checked_at: string | null;
+  /** commit null: the repository itself is the problem. */
+  failed: null | { commit: string | null; reason: string };
 }
 
 interface NamespaceObj extends KubeObject {
@@ -39,9 +53,10 @@ interface NamespaceObj extends KubeObject {
 }
 interface DeploymentObj extends KubeObject {
   spec?: { replicas?: number; template?: { metadata?: { annotations?: Record<string, string> }; spec?: { containers: { image?: string; ports?: { containerPort: number }[] }[] } } };
-  status?: { observedGeneration?: number; updatedReplicas?: number; availableReplicas?: number; conditions?: { type: string; status: string; reason?: string }[] };
+  status?: { observedGeneration?: number; replicas?: number; updatedReplicas?: number; availableReplicas?: number; conditions?: { type: string; status: string; reason?: string }[] };
 }
 interface PodObj extends KubeObject {
+  spec?: { containers: { image?: string }[] };
   status?: { conditions?: { type: string; status: string; reason?: string }[]; containerStatuses?: { state?: { waiting?: { reason?: string }; terminated?: { reason?: string } }; lastState?: { terminated?: { message?: string } }; restartCount?: number }[] };
 }
 
@@ -56,6 +71,8 @@ const FAILURES: Record<string, string> = {
 };
 
 const LARGE_DATA = 'Its files use more than 1.5 GB. A last copy can hold at most 2 GB after compression, so keep a copy of large files yourself.';
+
+const noRoom = (p: PodObj): boolean => !!p.status?.conditions?.some((c) => c.type === 'PodScheduled' && c.status === 'False' && c.reason === 'Unschedulable');
 
 const claimName = (app: string): string => `app-${app}`;
 
@@ -83,6 +100,10 @@ export const EXPOSURE_LOCKED = 'Sites cannot be opened to the internet yet. They
 
 const repository = (rentalId: string): string => `rentals/${rentalId}`;
 const KEEP_IMAGES = 3;
+/** A new version must answer within this time (it may download its image and prepare its database first). */
+const START_MS = 5 * 60_000;
+/** An automatic build that fails for reasons of ours is repeated, but not for ever. */
+const MAX_TRIES = 3;
 const LOG_LIMIT = 1024 * 1024;
 
 /**
@@ -146,8 +167,8 @@ export class Rentals {
     for (const c of claims) if (c.metadata.name !== (keep && claimName(keep))) await this.kube.delete(objectPath({ ...c, apiVersion: 'v1', kind: 'ConfigMap' }));
   }
 
-  private async reconcile(r: RentalRecord, env?: AppEnv): Promise<void> {
-    const record: RentalRecord = hasRoute(r) && (await this.replacesPod(r)) ? { ...r, swapping: true } : r;
+  private async reconcile(r: RentalRecord, env?: AppEnv, keepRoute = !!r.update && !r.update.tight): Promise<void> {
+    const record: RentalRecord = !keepRoute && hasRoute(r) && (await this.replacesPod(r)) ? { ...r, swapping: true } : r;
     await this.kube.apply(namespaceObject(this.t, record));
     const objects = namespacedObjects(this.t, record);
     // Quota, limits, network policy and service account first, so nothing ever runs without them.
@@ -207,6 +228,7 @@ export class Rentals {
       const existing = await this.load(rentalId);
       if (existing?.ns.status?.phase === 'Terminating') throw new Conflict('deleting', 'This rental is being deleted');
       const old = existing?.record;
+      if (spec.auto_update === undefined && old?.spec.auto_update !== undefined && !spec.image) spec = { ...spec, auto_update: old.spec.auto_update };
       if (old && old.owner_sub !== ownerSub) throw new Conflict('owner_mismatch', 'owner_sub differs from the rental owner');
       if (old && old.plan.storage_gib !== plan.storage_gib) throw new Conflict('storage_change', 'Changing the storage size of an existing rental is not supported yet');
       if (!old && (await this.all()).length >= this.limits.maxApps) throw new Conflict('server_full', 'There is no room for another app right now. Try again later');
@@ -246,8 +268,8 @@ export class Rentals {
     if (count >= this.limits.buildsPerDay) throw new TooMany(`This app was built ${count} times in the last 24 hours, which is the limit. The next build is possible at ${nextAt!.toISOString().slice(11, 16)} UTC`, nextAt!);
   }
 
-  private async queue(rentalId: string, spec: Spec): Promise<string> {
-    const { id, replaced } = await this.store.queueBuild(rentalId, spec.image ? { image: spec.image } : { git_url: spec.git_url, git_ref: spec.git_ref, root_dir: spec.root_dir });
+  private async queue(rentalId: string, spec: Spec, commit?: string): Promise<string> {
+    const { id, replaced } = await this.store.queueBuild(rentalId, spec.image ? { image: spec.image } : { git_url: spec.git_url, git_ref: spec.git_ref, root_dir: spec.root_dir, ...(commit ? { commit } : {}) });
     for (const old of replaced) await this.parts.builds!.removeJob(old);
     return id;
   }
@@ -267,6 +289,100 @@ export class Rentals {
     });
   }
 
+  /** Switches automatic updates on or off. The app itself is not touched. */
+  setAutoUpdate(rentalId: string, enabled: boolean): Promise<RentalView> {
+    return this.store.withRental(rentalId, async () => {
+      const old = await this.live(rentalId);
+      if (!old.spec.git_url || old.spec.image) throw new Conflict('no_repository', 'This app does not come from a repository');
+      const record: RentalRecord = { ...old, spec: { ...old.spec, auto_update: enabled } };
+      await this.kube.apply(namespaceObject(this.t, record));
+      if (!enabled) await this.store.removeUpdateCheck(rentalId);
+      else if (!old.spec.auto_update) await this.store.newUpdateCheck(rentalId, sourceKey(record.spec), this.now());
+      return { ...(await this.view(record)), update: await this.updateView(record) };
+    });
+  }
+
+  /** Builds a commit found in the repository, unless it runs, was tried in vain, or something else is going on. limit: why it has to wait. */
+  autoBuild(rentalId: string, source: string, commit: string): Promise<{ busy?: boolean; limit?: string }> {
+    return this.store.withRental(rentalId, async () => {
+      const existing = await this.load(rentalId);
+      const record = existing?.record;
+      if (!record || existing.ns.status?.phase === 'Terminating' || !record.spec.auto_update || !record.spec.git_url || record.desired !== 'running' || sourceKey(record.spec) !== source) return {};
+      const last = await this.store.latestBuild(rentalId);
+      if (last?.state === 'queued' || last?.state === 'running' || (record.update && record.idle !== 'asleep')) return { busy: true };
+      const running = await this.store.lastSuccess(rentalId);
+      if (running?.commit_sha === commit && record.built_image) return {};
+      const { git_url, git_ref = null, root_dir = null } = record.spec;
+      const tried = await this.store.failures({ rental_id: rentalId, git_url, git_ref, root_dir }, commit);
+      if (tried.own || tried.all >= MAX_TRIES) return {};
+      try {
+        await this.checkBuilds(rentalId);
+      } catch (e) {
+        if (e instanceof TooMany) return { limit: `${e.message}. The newest version is built then.` };
+        throw e;
+      }
+      await this.queue(rentalId, record.spec, commit);
+      await this.announce(record);
+      return {};
+    });
+  }
+
+  private async updateView(record: RentalRecord): Promise<UpdateView> {
+    const id = record.rental_id;
+    const [last, success, check] = [await this.store.latestBuild(id), await this.store.lastSuccess(id), await this.store.updateCheck(id)];
+    // An app that sleeps has its new version, though it has not proved itself yet.
+    const before = record.idle === 'asleep' ? undefined : record.update;
+    const starting = before || (last?.state === 'succeeded' && shouldRun(record) && !record.idle && (await this.view(record)).state === 'pending');
+    const open = last?.state === 'queued' || last?.state === 'running';
+    return {
+      auto: !!record.spec.auto_update,
+      phase: open ? (last.step ?? 'downloading') : starting ? 'starting' : null,
+      running_commit: before ? before.commit : (record.built_image && success?.commit_sha) || null,
+      updated_at: before ? before.at : (record.built_image && success?.finished_at?.toISOString()) || null,
+      checked_at: check?.checked_at?.toISOString() ?? null,
+      failed: check?.problem ? { commit: check.problem_commit, reason: check.problem } : last?.state === 'failed' ? { commit: last.commit_sha, reason: last.message } : null,
+    };
+  }
+
+  /**
+   * A new version was started beside the running one: finishes when it answers, or brings the old one back. Only then the build counts as failed, so
+   * the same commit is not tried again.
+   */
+  private finishUpdate(rentalId: string): Promise<void> {
+    return this.store.withRental(rentalId, async () => {
+      const { update, ...record } = await this.live(rentalId);
+      if (!update || record.idle === 'asleep') return;
+      const s = (await this.deploymentOf(record))?.status;
+      const up = (await this.available(record)) && s?.replicas === 1 && s.updatedReplicas === 1;
+      if (up || !shouldRun(record)) {
+        const { swapping: _, idle: _idle, ...done } = record;
+        await this.reconcile(done, undefined, true);
+        await this.announce(done);
+        return;
+      }
+      const pods = (await this.kube.list<PodObj>(pathFor('v1', 'Pod', namespaceName(this.t, rentalId)), `${LABEL.component}=app`)).filter((p) => p.spec?.containers[0]?.image === record.built_image);
+      if (!update.tight && pods.some(noRoom)) {
+        // Both do not fit. The old one makes room, and still comes back when the new one does not start.
+        await this.reconcile({ ...record, swapping: true, update: { ...update, tight: true, since: this.now().toISOString() } });
+        return;
+      }
+      let reason: string | undefined;
+      let transient = false;
+      for (const pod of pods) {
+        const waiting = pod.status?.containerStatuses?.map((c) => c.state?.waiting?.reason).find((w) => w && FAILURES[w]);
+        if (!waiting) continue;
+        reason = (await this.crashReason(record, pod)) ?? FAILURES[waiting]!;
+        transient = /Image/.test(waiting);
+      }
+      if (!reason && this.now().getTime() - Math.max(Date.parse(update.since), Date.parse(record.updated_at)) > START_MS) reason = 'The new version did not answer in time. Check that it listens on 0.0.0.0 and on the PORT variable.';
+      if (!reason) return;
+      await this.store.startFailed(update.build, reason, transient);
+      const { swapping: _, idle: _idle, ...old } = { ...record, built_image: update.image, updated_at: this.now().toISOString() };
+      await this.reconcile(old, undefined, !update.tight);
+      await this.announce(old);
+    });
+  }
+
   /** A repeated PUT does not build again; a new source, or a retry after a failure, does. */
   private async needsBuild(rentalId: string, spec: Spec): Promise<boolean> {
     const last = await this.store.latestBuild(rentalId);
@@ -283,8 +399,14 @@ export class Rentals {
       // Deploy first: if this fails the build stays open and the next pass repeats it.
       const latest = await this.store.latestBuild(build.rental_id);
       if (latest?.id !== build.id) return;
-      const { idle: _, ...kept } = existing.record;
-      const record: RentalRecord = { ...kept, built_image: r.image, updated_at: this.now().toISOString() };
+      // Nobody asked for an automatic build, so it does not wake the app.
+      const { idle, ...kept } = existing.record;
+      const old = existing.record;
+      const running = await this.store.lastSuccess(build.rental_id);
+      const ts = this.now().toISOString();
+      const beside = old.built_image && old.built_image !== r.image && old.desired === 'running' && (!!idle || (hasRoute(old) && (await this.available(old))));
+      const update = old.update ? { ...old.update, build: build.id, since: ts } : beside ? { build: build.id, image: old.built_image!, commit: running?.commit_sha ?? null, at: running?.finished_at?.toISOString() ?? null, since: ts, ...(idle ? { tight: true } : {}) } : undefined;
+      const record: RentalRecord = { ...kept, ...(idle && build.automatic ? { idle } : {}), ...(update ? { update } : {}), built_image: r.image, updated_at: ts };
       await this.reconcile(record);
       await this.store.finishBuild(build.id, done);
       const keep = (await this.store.builds(build.rental_id)).filter((b) => b.state === 'succeeded').slice(0, KEEP_IMAGES).map((b) => b.id);
@@ -460,7 +582,7 @@ export class Rentals {
     const existing = await this.load(rentalId);
     if (!existing) throw new NotFound();
     if (existing.ns.status?.phase === 'Terminating') return this.shape(existing.record, 'deleted', 'The app and its data are being removed.');
-    return this.view(existing.record);
+    return { ...(await this.view(existing.record)), update: await this.updateView(existing.record) };
   }
 
   /** Stops the pod of an app nobody visits. Its data, address and settings stay; the next visit starts it (wake). */
@@ -468,7 +590,7 @@ export class Rentals {
     return this.store.withRental(rentalId, async () => {
       const old = await this.live(rentalId);
       // Only an app that works: a broken one must keep showing its error.
-      if (!shouldRun(old) || old.idle || !(await this.available(old))) return false;
+      if (!shouldRun(old) || old.idle || old.update || !(await this.available(old))) return false;
       await this.parts.sample?.(old);
       const record: RentalRecord = { ...old, idle: 'asleep' };
       await this.reconcile(record);
@@ -487,13 +609,14 @@ export class Rentals {
     if (record.restoring) return (await this.view(record)).state === 'failed' ? 'broken' : 'starting';
     if (!imageOf(record)) return (await this.store.latestBuild(record.rental_id))?.state === 'failed' ? 'build_failed' : 'building';
     // A first start, a new version taking over, or a crash: the ingress controller has no route to a pod that answers.
-    if (record.swapping) await this.finishStart(record.rental_id);
+    if (record.update) await this.finishUpdate(record.rental_id);
+    else if (record.swapping) await this.finishStart(record.rental_id);
     if (!record.idle) return (await this.view(record)).state === 'failed' ? 'broken' : 'starting';
     if (record.idle === 'asleep') {
       await this.store.withRental(record.rental_id, async () => {
         const now = await this.live(record.rental_id);
         if (now.idle !== 'asleep') return;
-        const next: RentalRecord = { ...now, idle: 'waking' };
+        const next: RentalRecord = { ...now, idle: 'waking', ...(now.update ? { update: { ...now.update, since: this.now().toISOString() } } : {}) };
         await this.reconcile(next);
         await this.announce(next);
       });
@@ -505,6 +628,7 @@ export class Rentals {
   private finishStart(rentalId: string): Promise<void> {
     return this.store.withRental(rentalId, async () => {
       const { idle, swapping, ...record } = await this.live(rentalId);
+      if (record.update) return; // finishUpdate decides
       if (idle === 'asleep' || (!idle && !swapping)) return;
       if (!(await this.available(record)) && (await this.view(record)).state !== 'failed') return;
       await this.reconcile(record);
@@ -540,7 +664,8 @@ export class Rentals {
       await this.suspend(record.rental_id, 'The app was stopped because its maximum run time is over. Its data is kept.');
       return;
     }
-    if (record.idle === 'waking' || record.swapping) await this.finishStart(record.rental_id);
+    if (record.update) await this.finishUpdate(record.rental_id);
+    else if (record.idle === 'waking' || record.swapping) await this.finishStart(record.rental_id);
     await this.store.withRental(record.rental_id, async () => {
       const existing = await this.load(record.rental_id);
       if (!existing || existing.ns.status?.phase === 'Terminating') return;
@@ -590,7 +715,7 @@ export class Rentals {
     const dep = await this.deploymentOf(record);
     if ((dep?.status?.availableReplicas ?? 0) >= 1) return view('running', record.large_data ? `The app is running. ${LARGE_DATA}` : 'The app is running.');
     const pods = await this.kube.list<PodObj>(pathFor('v1', 'Pod', nsName), `${LABEL.component}=app`);
-    if (record.idle !== 'waking' && pods.some((p) => p.status?.conditions?.some((c) => c.type === 'PodScheduled' && c.status === 'False' && c.reason === 'Unschedulable'))) {
+    if (record.idle !== 'waking' && pods.some(noRoom)) {
       return view('pending', 'The server is full right now. The app starts as soon as there is room.');
     }
     for (const pod of pods) {

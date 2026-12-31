@@ -138,6 +138,21 @@ it('tells the core how full the server is and how much of its plan an app uses',
   expect(await usage()).toEqual({ state: 'paused', cpu_percent: null, memory_percent: null });
 });
 
+it('switches automatic updates, only for an app from a repository', async () => {
+  const id = randomUUID();
+  const set = (of: string, enabled: unknown) => app.inject({ method: 'PUT', url: `/v1/rentals/${of}/auto-update`, headers: auth, payload: { enabled } as object });
+  await put(id, body({ spec: { app: 'auto-app', git_url: 'https://git.example/a.git', auto_update: true } }));
+  const get = async () => (await app.inject({ url: `/v1/rentals/${id}`, headers: auth })).json().update;
+  expect(await get()).toEqual({ auto: true, phase: 'downloading', running_commit: null, updated_at: null, checked_at: null, failed: null });
+  const off = await set(id, false);
+  expect([off.statusCode, off.json().update.auto, (await get()).auto]).toEqual([202, false, false]);
+  expect((await set(id, 'yes')).statusCode).toBe(400);
+  expect((await set(randomUUID(), true)).statusCode).toBe(404);
+  const image = randomUUID();
+  await put(image, body({ spec: { app: 'image-app', image: 'x/y:1', auto_update: true } }));
+  expect((await set(image, true)).json().code).toBe('no_repository');
+});
+
 describe('service authentication', () => {
   const id = randomUUID();
   it('refuses missing, foreign-audience, wrong-client and wrong-scope tokens', async () => {
@@ -351,6 +366,7 @@ describe('conflicts and validation', () => {
     ['privileged port', null, body({ spec: { app: 'my-app', image: 'x/y:1', port: 80 } })],
     ['PORT override', null, body({ spec: { app: 'my-app', image: 'x/y:1', env: { PORT: '1' } } })],
     ['a copy that is no id', null, body({ restore_from: '../x' })],
+    ['auto_update that is no switch', null, body({ spec: { app: 'my-app', git_url: 'https://git.example/x.git', auto_update: 'on' } })],
     ['zero cpu', null, body({ plan: plan({ cpu_millicores: 0 }) })],
   ])('refuses %s with 400 problem+json', async (_name, id, b) => {
     const r = await app.inject({ method: 'PUT', url: `/v1/rentals/${id ?? randomUUID()}`, headers: auth, payload: b as object });

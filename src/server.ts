@@ -18,6 +18,7 @@ import { Restores } from './restores.js';
 import { Store } from './store.js';
 import { StudentDb } from './student-db.js';
 import type { RentalRecord } from './template.js';
+import { Updates } from './updates.js';
 import { kubeletStats, liveUsage, readUsage } from './usage.js';
 import { buildWaker } from './waker.js';
 
@@ -30,6 +31,7 @@ const store = new Store(cfg.databaseUrl, logError('database pool'));
 const studentDb = cfg.studentDb && new StudentDb(cfg.studentDb, logError('student database pool'));
 const registry = cfg.registry && new Registry(cfg.registry);
 const builds = cfg.build && cfg.registry && new Builds(kube, store, cfg.build, cfg.registry);
+const updates = builds && cfg.build && new Updates(kube, store, cfg.build, { everyMs: cfg.build.updateCheckSeconds * 1000, settleMs: cfg.build.updateSettleSeconds * 1000 });
 const objects = cfg.exports && new S3Store(cfg.exports);
 const exports = cfg.exports && new Exports(kube, store, cfg.template, cfg.exports, objects!, cfg.envName);
 const restores = cfg.exports && new Restores(kube, store, cfg.template, cfg.exports, objects!);
@@ -71,7 +73,7 @@ for (const [name, on] of Object.entries({ builds, exports, studentDb, events: cf
 const upload = exports && restores && buildUploadApp(cfg.logLevel, (id, token, body) => exports.receive(id, token, body), (id, token) => restores.send(id, token));
 
 const controller = new Controller({
-  store, rentals, builds, exports, restores, studentDb, readUsage: usage, idleSleep: { minutes: cfg.idleSleepMinutes, visits: traefikVisits(kube, cfg.template) }, usage: cfg.usage, outboxRetentionDays: cfg.outboxRetentionDays, log: app.log, metrics: app.metricsRegistry,
+  store, rentals, builds, exports, restores, updates, studentDb, readUsage: usage, idleSleep: { minutes: cfg.idleSleepMinutes, visits: traefikVisits(kube, cfg.template) }, usage: cfg.usage, outboxRetentionDays: cfg.outboxRetentionDays, log: app.log, metrics: app.metricsRegistry,
   errors: new Counter({ name: 'controller_errors_total', help: 'Failed background steps', labelNames: ['part'], registers: [app.metricsRegistry] }),
 });
 

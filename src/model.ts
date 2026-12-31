@@ -35,6 +35,8 @@ export interface Spec {
   port?: number;
   /** Who may see the site. Absent: campus. */
   exposure?: 'public';
+  /** Build every new commit of the branch by itself (updates.ts). Absent in a request: as before. */
+  auto_update?: boolean;
 }
 
 /** Environment variables of the app. Kept in a Secret, never in annotations or logs. */
@@ -156,6 +158,7 @@ export function parseSpec(v: unknown): { spec: Spec; env: AppEnv | undefined } {
   const image = s.image === undefined ? undefined : parseImage(s.image);
   if (s.git_url === undefined && s.image === undefined) throw new InvalidInput('spec needs git_url or image');
   if (s.exposure !== undefined && s.exposure !== 'campus' && s.exposure !== 'public') throw new InvalidInput('spec.exposure must be "campus" or "public"');
+  if (s.auto_update !== undefined && typeof s.auto_update !== 'boolean') throw new InvalidInput('spec.auto_update must be true or false');
   const port = s.port === undefined ? 8080 : int(s.port, 'spec.port', 1024, 65_535);
 
   const env = s.env === undefined ? undefined : parseEnv(s.env, 'spec.env');
@@ -164,6 +167,7 @@ export function parseSpec(v: unknown): { spec: Spec; env: AppEnv | undefined } {
   if (s.git_ref !== undefined) spec.git_ref = s.git_ref as string;
   if (s.root_dir !== undefined) spec.root_dir = s.root_dir as string;
   if (image) spec.image = image;
+  if (s.auto_update !== undefined && !image) spec.auto_update = s.auto_update as boolean;
   if (s.exposure === 'public') spec.exposure = 'public';
   return { spec, env };
 }

@@ -108,6 +108,15 @@ export async function registerRentalApi(app: FastifyInstance, d: ApiDeps): Promi
 
   app.get<P>('/v1/rentals/:id/usage', (req, reply) => run('usage_now', req, reply, async () => d.usageNow(await d.rentals.record(req.params.id))));
 
+  app.put<P>('/v1/rentals/:id/auto-update', async (req, reply) => {
+    const out = await run('auto_update', req, reply, () => {
+      const enabled = (req.body as { enabled?: unknown } | null)?.enabled;
+      if (typeof enabled !== 'boolean') throw new InvalidInput('enabled must be true or false');
+      return d.rentals.setAutoUpdate(req.params.id, enabled);
+    });
+    return reply.sent ? out : reply.status(202).send(out);
+  });
+
   app.post<P>('/v1/rentals/:id/restart', async (req, reply) => {
     const out = await run('restart', req, reply, () => d.rentals.restart(req.params.id));
     return reply.sent ? out : reply.status(202).send(out);

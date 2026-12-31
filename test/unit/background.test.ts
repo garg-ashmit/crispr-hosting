@@ -51,7 +51,7 @@ let open: Set<string>;
 beforeAll(async () => { ({ store, drop } = await freshStore()); });
 afterAll(() => drop());
 beforeEach(async () => {
-  await store.pool.query('TRUNCATE rental_states, tombstones, outbox, builds, exports, restores, usage_counters, usage_samples');
+  await store.pool.query('TRUNCATE rental_states, tombstones, outbox, builds, exports, restores, update_checks, usage_counters, usage_samples');
   kube = new FakeKube();
   const data = new Map<string, string>();
   objects = {

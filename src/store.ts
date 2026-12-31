@@ -15,11 +15,31 @@ export interface Build {
   stack: string | null;
   state: 'queued' | 'running' | 'succeeded' | 'failed';
   message: string;
+  /** Of an automatic build from the start; else known when the code was fetched. */
   commit_sha: string | null;
+  automatic: boolean;
+  /** Failed for a reason that says nothing about the commit. */
+  transient: boolean;
+  step: BuildStep | null;
   image: string | null;
   started_at: Date | null;
   finished_at: Date | null;
   created_at: Date;
+}
+
+export type BuildStep = 'downloading' | 'building';
+
+/** What is known about the repository of an app that updates itself. */
+export interface UpdateCheck {
+  rental_id: string;
+  source: string;
+  next_at: Date;
+  checked_at: Date | null;
+  seen_commit: string | null;
+  seen_at: Date | null;
+  errors: number;
+  problem: string | null;
+  problem_commit: string | null;
 }
 
 export interface Export {
@@ -74,7 +94,8 @@ export interface UsageRow {
   egress_bytes: number;
 }
 
-const BUILD_COLUMNS = 'id, rental_id, git_url, git_ref, root_dir, source_image, stack, state, message, commit_sha, image, started_at, finished_at, created_at';
+const BUILD_COLUMNS = 'id, rental_id, git_url, git_ref, root_dir, source_image, stack, state, message, commit_sha, automatic, transient, step, image, started_at, finished_at, created_at';
+const CHECK_COLUMNS = 'rental_id, source, next_at, checked_at, seen_commit, seen_at, errors, problem, problem_commit';
 const EXPORT_COLUMNS = 'id, rental_id, owner_sub, state, message, object_key, bytes, created_at';
 const RESTORE_COLUMNS = 'id, rental_id, export_id, state, message, updated_at';
 /** Advisory lock keys. Usage writes and reads share one, so a sample never appears behind a cursor the core already passed. */
@@ -173,6 +194,7 @@ export class Store {
       await c.query('UPDATE builds SET log = NULL, updated_at = now() WHERE rental_id = $1', [r.rentalId]);
       await c.query('DELETE FROM usage_counters WHERE rental_id = $1', [r.rentalId]);
       await c.query('DELETE FROM restores WHERE rental_id = $1', [r.rentalId]);
+      await c.query('DELETE FROM update_checks WHERE rental_id = $1', [r.rentalId]);
     });
   }
 
@@ -183,11 +205,11 @@ export class Store {
   // --- builds
 
   /** Queues a build. Older open builds of the rental are replaced; their ids are returned so their jobs can be removed. */
-  queueBuild(rentalId: string, s: { git_url?: string | undefined; git_ref?: string | undefined; root_dir?: string | undefined; image?: string }): Promise<{ id: string; replaced: string[] }> {
+  queueBuild(rentalId: string, s: { git_url?: string | undefined; git_ref?: string | undefined; root_dir?: string | undefined; image?: string; commit?: string }): Promise<{ id: string; replaced: string[] }> {
     return this.tx(async (c) => {
       const replaced = await this.closeBuilds(c, rentalId, 'Replaced by a newer build.');
       const id = randomUUID();
-      await c.query(`INSERT INTO builds (id, rental_id, git_url, git_ref, root_dir, source_image, stack, state, message) VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', 'Waiting for a free build slot.')`, [id, rentalId, s.git_url ?? '', s.git_ref ?? null, s.root_dir ?? null, s.image ?? null, s.image ? 'image' : null]);
+      await c.query(`INSERT INTO builds (id, rental_id, git_url, git_ref, root_dir, source_image, stack, commit_sha, automatic, state, message) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', 'Waiting for a free build slot.')`, [id, rentalId, s.git_url ?? '', s.git_ref ?? null, s.root_dir ?? null, s.image ?? null, s.image ? 'image' : null, s.commit ?? null, !!s.commit]);
       return { id, replaced };
     });
   }
@@ -198,7 +220,7 @@ export class Store {
 
   private async closeBuilds(c: pg.PoolClient, rentalId: string, message: string): Promise<string[]> {
     const { rows } = await c.query<{ id: string }>(
-      `UPDATE builds SET state = 'failed', message = $2, finished_at = now(), updated_at = now() WHERE rental_id = $1 AND state IN ('queued', 'running') RETURNING id`,
+      `UPDATE builds SET state = 'failed', transient = true, message = $2, finished_at = now(), updated_at = now() WHERE rental_id = $1 AND state IN ('queued', 'running') RETURNING id`,
       [rentalId, message],
     );
     return rows.map((r) => r.id);
@@ -236,12 +258,60 @@ export class Store {
   }
 
   /** false when the build was replaced or cancelled meanwhile. */
-  async finishBuild(id: string, r: { state: 'succeeded' | 'failed'; message: string; commit?: string; image?: string; log: string }): Promise<boolean> {
+  async finishBuild(id: string, r: { state: 'succeeded' | 'failed'; message: string; commit?: string; image?: string; log: string; transient?: boolean }): Promise<boolean> {
     // Postgres text cannot hold NUL bytes, and build output is untrusted.
     return !!(await this.pool.query(
-      `UPDATE builds SET state = $2, message = $3, commit_sha = $4, image = $5, log = $6, finished_at = now(), updated_at = now() WHERE id = $1 AND state IN ('queued', 'running')`,
-      [id, r.state, r.message, r.commit ?? null, r.image ?? null, r.log.replaceAll('\0', '')],
+      `UPDATE builds SET state = $2, message = $3, commit_sha = coalesce($4, commit_sha), image = $5, log = $6, transient = $7, finished_at = now(), updated_at = now() WHERE id = $1 AND state IN ('queued', 'running')`,
+      [id, r.state, r.message, r.commit ?? null, r.image ?? null, r.log.replaceAll('\0', ''), r.transient ?? false],
     )).rowCount;
+  }
+
+  async setBuildStep(id: string, step: BuildStep): Promise<void> {
+    await this.pool.query('UPDATE builds SET step = $2, updated_at = now() WHERE id = $1', [id, step]);
+  }
+
+  /** The build whose image runs (or last ran). */
+  async lastSuccess(rentalId: string): Promise<Build | undefined> {
+    return (await this.pool.query<Build>(`SELECT ${BUILD_COLUMNS} FROM builds WHERE rental_id = $1 AND state = 'succeeded' ORDER BY created_at DESC LIMIT 1`, [rentalId])).rows[0];
+  }
+
+  /** It was built, but does not start: the version before runs again. */
+  async startFailed(id: string, message: string, transient: boolean): Promise<void> {
+    await this.pool.query(`UPDATE builds SET state = 'failed', message = $2, transient = $3, updated_at = now() WHERE id = $1 AND state = 'succeeded'`, [id, message, transient]);
+  }
+
+  /** Failed tries to build one commit of one source: through its own fault, and all. */
+  async failures(b: Pick<Build, 'rental_id' | 'git_url' | 'git_ref' | 'root_dir'>, commit: string): Promise<{ own: number; all: number }> {
+    return (await this.pool.query<{ own: number; all: number }>(
+      `SELECT count(*) FILTER (WHERE NOT transient)::int AS own, count(*)::int AS all FROM builds
+       WHERE rental_id = $1 AND commit_sha = $2 AND state = 'failed' AND git_url = $3 AND git_ref IS NOT DISTINCT FROM $4 AND root_dir IS NOT DISTINCT FROM $5`,
+      [b.rental_id, commit, b.git_url, b.git_ref, b.root_dir])).rows[0]!;
+  }
+
+  // --- automatic updates
+
+  async updateChecks(): Promise<UpdateCheck[]> {
+    return (await this.pool.query<UpdateCheck>(`SELECT ${CHECK_COLUMNS} FROM update_checks`)).rows;
+  }
+
+  async updateCheck(rentalId: string): Promise<UpdateCheck | undefined> {
+    return (await this.pool.query<UpdateCheck>(`SELECT ${CHECK_COLUMNS} FROM update_checks WHERE rental_id = $1`, [rentalId])).rows[0];
+  }
+
+  async newUpdateCheck(rentalId: string, source: string, nextAt: Date): Promise<UpdateCheck> {
+    await this.removeUpdateCheck(rentalId);
+    return (await this.pool.query<UpdateCheck>(`INSERT INTO update_checks (rental_id, source, next_at) VALUES ($1, $2, $3) RETURNING ${CHECK_COLUMNS}`, [rentalId, source, nextAt])).rows[0]!;
+  }
+
+  /** Does nothing when the source changed or the updates were switched off meanwhile. */
+  async saveUpdateCheck(c: UpdateCheck): Promise<void> {
+    await this.pool.query(
+      `UPDATE update_checks SET next_at = $3, checked_at = $4, seen_commit = $5, seen_at = $6, errors = $7, problem = $8, problem_commit = $9, updated_at = now() WHERE rental_id = $1 AND source = $2`,
+      [c.rental_id, c.source, c.next_at, c.checked_at, c.seen_commit, c.seen_at, c.errors, c.problem, c.problem_commit]);
+  }
+
+  async removeUpdateCheck(rentalId: string): Promise<void> {
+    await this.pool.query('DELETE FROM update_checks WHERE rental_id = $1', [rentalId]);
   }
 
   // --- exports
@@ -407,10 +477,11 @@ export class Store {
     await this.pool.query('DELETE FROM outbox WHERE sent_at < now() - make_interval(days => $1)', [Math.ceil(o.outboxDays)]);
     await this.pool.query('DELETE FROM usage_samples WHERE period_end < now() - make_interval(days => $1)', [Math.ceil(o.usageDays)]);
     await this.pool.query(`DELETE FROM usage_counters WHERE updated_at < now() - interval '7 days'`);
-    // The newest build of a live rental stays: it says what is deployed.
+    // Of a live rental the newest build stays, and the newest that succeeded: they say what is deployed.
     await this.pool.query(
       `DELETE FROM builds b WHERE finished_at < now() - interval '90 days'
-       AND (EXISTS (SELECT 1 FROM tombstones t WHERE t.rental_id = b.rental_id) OR EXISTS (SELECT 1 FROM builds n WHERE n.rental_id = b.rental_id AND n.created_at > b.created_at))`);
+       AND (EXISTS (SELECT 1 FROM tombstones t WHERE t.rental_id = b.rental_id) OR (EXISTS (SELECT 1 FROM builds n WHERE n.rental_id = b.rental_id AND n.created_at > b.created_at)
+         AND (b.state <> 'succeeded' OR EXISTS (SELECT 1 FROM builds n WHERE n.rental_id = b.rental_id AND n.state = 'succeeded' AND n.created_at > b.created_at))))`);
     await this.pool.query(`UPDATE builds SET log = NULL, updated_at = now() WHERE log IS NOT NULL AND finished_at < now() - interval '30 days'`);
   }
 }

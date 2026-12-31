@@ -207,7 +207,8 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     try {
       // Visited: stays awake for longer than the limit.
       for (const end = Date.now() + 100_000; Date.now() < end; await sleep(5000)) expect(await visit()).toMatch(/200$/);
-      await until('the app to sleep', 200, async () => (await replicas()) === '0');
+      // Traefik keeps a finished connection for up to 90 seconds, and until then the app counts as visited.
+      await until('the app to sleep', 260, async () => (await replicas()) === '0');
       expect((await call('GET', `rentals/${id}`)).json).toMatchObject({ state: 'running', message: expect.stringMatching(/asleep/) });
       await until('its pod to stop', 60, async () => !(await kubectl('get', 'pods', '-n', ns, '-l', 'crisper.homes/component=app', '-o', 'name')));
       const from = Date.now();
@@ -217,7 +218,7 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
     } finally {
       await settings({ IDLE_SLEEP_MINUTES: '0' });
     }
-  });
+  }, 600_000);
 
   it.runIf(inVm)('the core reaches the API over TLS, and no other machine does', async () => {
     const ask = (token?: string) => new Promise<number>((resolve, reject) => {
@@ -260,6 +261,59 @@ describe.runIf(process.env.E2E === '1')('a student app from git to deletion', ()
       await call('DELETE', `rentals/${other}`);
     }
   }, 1_000_000);
+
+  describe('a new version', () => {
+    const rental = randomUUID();
+    const name = `upd-${rental.slice(0, 5)}`;
+    const mine = `rental-${rental}`;
+    const plan = { cpu_millicores: 250, memory_mib: 128, storage_gib: 1, max_processes: 128, egress_mbps: 10 };
+    const env = { WHOAMI_PORT_NUMBER: '8080' };
+    const get = async () => (await call('GET', `rentals/${rental}`)).json;
+    const pods = async () => (await kubectl('get', 'pods', '-n', mine, '-l', 'crisper.homes/component=app', '-o', 'name')).split('\n').filter(Boolean);
+    const sql = (q: string) => kubectl('exec', '-n', SYS, 'deployment/hosting-postgres', '--', 'psql', '-U', 'postgres', '-d', 'hosting', '-Atc', q);
+    /** Asks the site all the time until `done`, and gives back every answer that was not the site itself. */
+    const watch = async (seconds: number, done: () => Promise<boolean>) => {
+      const bad: string[] = [];
+      let n = 0;
+      let stop = false;
+      const asking = (async () => { while (!stop) { n++; const v = await visitApp(name); if (!v.endsWith('200')) bad.push(v); await sleep(200); } })();
+      try { await until('the new version', seconds, done); await sleep(8000); } finally { stop = true; await asking; }
+      console.log(`${n} requests during the change, ${bad.length} not answered by the site`);
+      return bad;
+    };
+    afterAll(async () => { await call('DELETE', `rentals/${rental}`); await settings({ UPDATE_CHECK_SECONDS: '300', UPDATE_SETTLE_SECONDS: '60' }); });
+
+    it('comes by itself after a new commit, without a single failed request', async () => {
+      await settings({ UPDATE_CHECK_SECONDS: '20', UPDATE_SETTLE_SECONDS: '10' });
+      await call('PUT', `rentals/${rental}`, { owner_sub: randomUUID(), plan, spec: { app: name, git_url: GIT_URL, env, auto_update: true } });
+      await built(rental);
+      await until('the page', 60, async () => (await visitApp(name)).endsWith('200'));
+      const commit = (await get()).update.running_commit;
+      const [old] = await pods();
+      // As if an older commit were running: the newest one in the repository is then "new".
+      await sql(`UPDATE builds SET commit_sha = repeat('0', 40) WHERE rental_id = '${rental}'`);
+      const phases = new Set<string>();
+      const bad = await watch(600, async () => { const { update } = await get(); phases.add(String(update.phase)); return update.running_commit === commit && update.phase === null; });
+      expect([...phases]).toEqual(expect.arrayContaining(['building', 'starting']));
+      expect(bad).toEqual([]);
+      expect(await pods()).not.toContain(old);
+      expect((await call('GET', `rentals/${rental}/builds`)).json.items).toHaveLength(2);
+    }, 1_000_000);
+
+    it('that does not start is taken back; the old one never stopped', async () => {
+      const before = await pods();
+      const owner = JSON.parse(await kubectl('get', 'namespace', mine, '-o', 'jsonpath={.metadata.annotations.crisper\\.homes/record}')).owner_sub;
+      // An image that wants administrator rights stands for a broken version.
+      await call('PUT', `rentals/${rental}`, { owner_sub: owner, plan, spec: { app: name, image: 'nginx:1.29-alpine' } });
+      const bad = await watch(400, async () => (await get()).update.failed !== null);
+      expect((await get()).update.failed.reason).toMatch(/needs administrator rights/);
+      expect(bad).toEqual([]);
+      await until('the broken pod to go', 60, async () => (await pods()).length === 1);
+      expect(await pods()).toEqual(before);
+      expect((await get()).state).toBe('running');
+      expect(await kubectl('get', 'resourcequota', 'rental-quota', '-n', mine, '-o', 'jsonpath={.spec.hard.limits\\.memory}')).toBe('256Mi');
+    }, 600_000);
+  });
 
   it('keeps base images and packages for the next build', async () => {
     const kept = (kind: string) => kubectl('exec', '-n', 'hosting-cache', 'deployment/cache', '--', 'sh', '-c', `grep -rlam1 "^KEY: ${kind}:" /cache/data | wc -l`).then(Number);
